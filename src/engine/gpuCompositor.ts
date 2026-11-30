@@ -7,61 +7,16 @@
 
 import { CompositorLayer, GpuCompositor } from '../core/adapters';
 import { CubeLutData, sampleCubeLut } from '../core/cubeLut';
-import { PreviewResolution } from '../core/otioSchema';
+import { ClipMaskSettings, PreviewResolution } from '../core/otioSchema';
+import {
+  NTK_COMPOSITOR_WGSL,
+  WGSL_FULL_UNIFORM_BYTE_LENGTH,
+  packFullWgslUniforms,
+  packLut3dRgba8,
+} from '../core/wgslPipeline';
 
 export type BrowserFrameSource = VideoFrame | ImageBitmap | HTMLCanvasElement;
 export type BrowserCompositorLayer = CompositorLayer<BrowserFrameSource>;
-
-const WGSL_SHADER = /* wgsl */ `
-struct Uniforms {
-  exposure: f32,
-  contrast: f32,
-  saturation: f32,
-  temperature: f32,
-  glow: f32,
-  opacity: f32,
-  pad0: f32,
-  pad1: f32,
-};
-
-@group(0) @binding(0) var mySampler: sampler;
-@group(0) @binding(1) var myTexture: texture_2d<f32>;
-@group(0) @binding(2) var<uniform> u: Uniforms;
-
-struct VertexOut {
-  @builtin(position) pos: vec4<f32>,
-  @location(0) uv: vec2<f32>,
-};
-
-@vertex
-fn vs_main(@builtin(vertex_index) idx: u32) -> VertexOut {
-  var positions = array<vec2<f32>, 6>(
-    vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(-1.0, 1.0),
-    vec2<f32>(-1.0, 1.0),  vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0)
-  );
-  var uvs = array<vec2<f32>, 6>(
-    vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 0.0),
-    vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0), vec2<f32>(1.0, 0.0)
-  );
-  var out: VertexOut;
-  out.pos = vec4<f32>(positions[idx], 0.0, 1.0);
-  out.uv = uvs[idx];
-  return out;
-}
-
-@fragment
-fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-  var c = textureSample(myTexture, mySampler, in.uv);
-  var rgb = c.rgb * pow(2.0, u.exposure);
-  rgb = (rgb - 0.5) * u.contrast + 0.5;
-  let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-  rgb = mix(vec3<f32>(luma), rgb, u.saturation);
-  rgb.r = rgb.r + u.temperature * 0.14;
-  rgb.b = rgb.b - u.temperature * 0.14;
-  rgb = rgb + vec3<f32>(u.glow * 0.18 * smoothstep(0.5, 1.0, luma));
-  return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), c.a * u.opacity);
-}
-`;
 
 const GLSL_VS = `#version 300 es
 in vec2 aPos;
@@ -119,13 +74,106 @@ export class BrowserGpuCompositor implements GpuCompositor<HTMLCanvasElement, Br
   private gpuSampler: any = null;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private gpuUniformBuffer: any = null;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private gpuLut3dTexture: any = null;
+  private gpuLut3dCacheKey: string = '';
 
   private renderWidth = 960;
   private renderHeight = 540;
   private grainTile: HTMLCanvasElement | null = null;
   private lutScratch: HTMLCanvasElement | null = null;
   private lutScratchCtx: CanvasRenderingContext2D | null = null;
+  private maskScratch: HTMLCanvasElement | null = null;
+  private maskScratchCtx: CanvasRenderingContext2D | null = null;
   private frameCounter = 0;
+
+  private ensureWebGpuLutTexture(lut: CubeLutData | null): unknown {
+    if (!this.gpuDevice) return null;
+    const key = lut ? `${lut.id}:${lut.size}` : '__identity_2x2x2__';
+    if (this.gpuLut3dTexture && this.gpuLut3dCacheKey === key) {
+      return this.gpuLut3dTexture;
+    }
+    this.gpuLut3dTexture?.destroy?.();
+    const packed = packLut3dRgba8(lut);
+    const n = packed.size;
+    const tex = this.gpuDevice.createTexture({
+      size: [n, n, n],
+      dimension: '3d',
+      format: 'rgba8unorm',
+      usage: 0x04 | 0x02, // TEXTURE_BINDING | COPY_DST
+    });
+    this.gpuDevice.queue.writeTexture(
+      { texture: tex },
+      packed.data,
+      { bytesPerRow: n * 4, rowsPerImage: n },
+      { width: n, height: n, depthOrArrayLayers: n }
+    );
+    this.gpuLut3dTexture = tex;
+    this.gpuLut3dCacheKey = key;
+    return tex;
+  }
+
+  private applyCanvas2dMask(mask: ClipMaskSettings, w: number, h: number): void {
+    if (!this.offscreenCompose || !this.offscreenCtx || !mask.enabled) return;
+    if (!this.maskScratch) {
+      this.maskScratch = document.createElement('canvas');
+      this.maskScratchCtx = this.maskScratch.getContext('2d');
+    }
+    if (!this.maskScratch || !this.maskScratchCtx) return;
+    if (this.maskScratch.width !== w || this.maskScratch.height !== h) {
+      this.maskScratch.width = w;
+      this.maskScratch.height = h;
+    }
+    const mctx = this.maskScratchCtx;
+    mctx.save();
+    mctx.setTransform(1, 0, 0, 1, 0, 0);
+    mctx.clearRect(0, 0, w, h);
+
+    // Draw feathered alpha shape
+    const cx = mask.centerX * w;
+    const cy = mask.centerY * h;
+    const rw = Math.max(8, (mask.width * w) / 2);
+    const rh = Math.max(8, (mask.height * h) / 2);
+    const blurPx = Math.round(mask.feather * Math.min(w, h) * 0.12);
+
+    if (mask.invert) {
+      mctx.fillStyle = '#ffffff';
+      mctx.fillRect(0, 0, w, h);
+      mctx.globalCompositeOperation = 'destination-out';
+    } else {
+      mctx.fillStyle = '#ffffff';
+    }
+
+    if (blurPx > 0) {
+      mctx.filter = `blur(${blurPx}px)`;
+    }
+
+    mctx.translate(cx, cy);
+    mctx.rotate((mask.rotationDeg * Math.PI) / 180);
+    mctx.beginPath();
+    if (mask.shape === 'circle') {
+      mctx.ellipse(0, 0, rw, rh, 0, 0, Math.PI * 2);
+    } else if (mask.shape === 'rectangle') {
+      mctx.rect(-rw, -rh, rw * 2, rh * 2);
+    } else {
+      // Linear half-plane mask
+      mctx.rect(-w * 2, 0, w * 4, h * 2);
+    }
+    mctx.fill();
+    mctx.filter = 'none';
+    mctx.restore();
+
+    // Composite offscreen image cleanly through the feathered mask onto dark backdrop
+    const ctx = this.offscreenCtx;
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalCompositeOperation = 'destination-in';
+    ctx.drawImage(this.maskScratch, 0, 0, w, h);
+    ctx.globalCompositeOperation = 'destination-over';
+    ctx.fillStyle = '#090b0f';
+    ctx.fillRect(0, 0, w, h);
+    ctx.restore();
+  }
 
   private ensureGrainTile(): HTMLCanvasElement | null {
     if (this.grainTile) return this.grainTile;
@@ -212,7 +260,7 @@ export class BrowserGpuCompositor implements GpuCompositor<HTMLCanvasElement, Br
           if (ctx) {
             const format = nav.gpu.getPreferredCanvasFormat();
             ctx.configure({ device, format, alphaMode: 'premultiplied' });
-            const shaderModule = device.createShaderModule({ code: WGSL_SHADER });
+            const shaderModule = device.createShaderModule({ code: NTK_COMPOSITOR_WGSL });
             const pipeline = device.createRenderPipeline({
               layout: 'auto',
               vertex: { module: shaderModule, entryPoint: 'vs_main' },
@@ -226,11 +274,18 @@ export class BrowserGpuCompositor implements GpuCompositor<HTMLCanvasElement, Br
             this.gpuDevice = device;
             this.gpuContext = ctx;
             this.gpuPipeline = pipeline;
-            this.gpuSampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
+            this.gpuSampler = device.createSampler({
+              magFilter: 'linear',
+              minFilter: 'linear',
+              addressModeU: 'clamp-to-edge',
+              addressModeV: 'clamp-to-edge',
+              addressModeW: 'clamp-to-edge',
+            });
             this.gpuUniformBuffer = device.createBuffer({
-              size: 32,
+              size: WGSL_FULL_UNIFORM_BYTE_LENGTH,
               usage: 0x0040 | 0x0008, // UNIFORM | COPY_DST
             });
+            this.ensureWebGpuLutTexture(null);
             this.backend = 'webgpu';
             return 'webgpu';
           }
@@ -709,62 +764,98 @@ export class BrowserGpuCompositor implements GpuCompositor<HTMLCanvasElement, Br
     }
     ctx.restore();
 
-    // 1b. Screen-space Post-FX from Composable Preset Stack & Adjustment Layers
-    if (activePostFxLayer?.activeLut) {
-      this.applyCubeLutToOffscreen(
-        activePostFxLayer.activeLut.lut,
-        activePostFxLayer.activeLut.intensity
-      );
-    }
+    // 1b. Screen-space Post-FX fallback (runs in Canvas2D/WebGL2; WebGPU executes full-res WGSL 3D LUT + Lift/Gamma/Gain + Mask + Grain + Vignette natively!)
+    const activeMask = primaryColorLayer?.mask?.enabled ? primaryColorLayer.mask : undefined;
+    if (this.backend !== 'webgpu') {
+      // Approximate 3-Way Lift / Gamma / Gain tint wash on Canvas2D/WebGL2 fallback
+      if (primaryColorLayer) {
+        const lift = primaryColorLayer.lift ?? [0, 0, 0];
+        const gain = primaryColorLayer.gain ?? [1, 1, 1];
+        const gamma = primaryColorLayer.gamma ?? [1, 1, 1];
+        const liftMag = Math.abs(lift[0]) + Math.abs(lift[1]) + Math.abs(lift[2]);
+        const gainMag = Math.abs(gain[0] - 1) + Math.abs(gain[1] - 1) + Math.abs(gain[2] - 1);
+        const gammaMag = Math.abs(gamma[0] - 1) + Math.abs(gamma[1] - 1) + Math.abs(gamma[2] - 1);
+        if (liftMag > 0.01 || gainMag > 0.01 || gammaMag > 0.01) {
+          const avgGain = (gain[0] + gain[1] + gain[2]) / 3;
+          const rShift = Math.round(Math.max(0, Math.min(255, 128 + (lift[0] + (gain[0] - 1) * 0.6 + (gamma[0] - 1) * 0.4) * 180)));
+          const gShift = Math.round(Math.max(0, Math.min(255, 128 + (lift[1] + (gain[1] - 1) * 0.6 + (gamma[1] - 1) * 0.4) * 180)));
+          const bShift = Math.round(Math.max(0, Math.min(255, 128 + (lift[2] + (gain[2] - 1) * 0.6 + (gamma[2] - 1) * 0.4) * 180)));
+          ctx.save();
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.globalCompositeOperation = 'soft-light';
+          ctx.globalAlpha = Math.min(0.65, (liftMag + gainMag + gammaMag) * 0.45);
+          ctx.fillStyle = `rgb(${rShift}, ${gShift}, ${bShift})`;
+          ctx.fillRect(0, 0, w, h);
+          if (Math.abs(avgGain - 1) > 0.03) {
+            ctx.globalCompositeOperation = avgGain > 1 ? 'screen' : 'multiply';
+            ctx.globalAlpha = Math.min(0.45, Math.abs(avgGain - 1) * 0.4);
+            ctx.fillStyle = avgGain > 1 ? '#ffffff' : '#000000';
+            ctx.fillRect(0, 0, w, h);
+          }
+          ctx.restore();
+        }
+      }
 
-    if (activePostFxLayer?.tintOverlay) {
-      const tint = activePostFxLayer.tintOverlay;
-      ctx.save();
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.globalCompositeOperation =
-        tint.blendMode === 'normal' ? 'source-over' : tint.blendMode;
-      ctx.globalAlpha = tint.opacity;
-      ctx.fillStyle = tint.hex;
-      ctx.fillRect(0, 0, w, h);
-      ctx.restore();
-    }
+      if (activePostFxLayer?.activeLut) {
+        this.applyCubeLutToOffscreen(
+          activePostFxLayer.activeLut.lut,
+          activePostFxLayer.activeLut.intensity
+        );
+      }
 
-    if (activePostFxLayer && (activePostFxLayer.grain ?? 0) > 0.02) {
-      const tile = this.ensureGrainTile();
-      if (tile) {
+      if (activePostFxLayer?.tintOverlay) {
+        const tint = activePostFxLayer.tintOverlay;
         ctx.save();
         ctx.setTransform(1, 0, 0, 1, 0, 0);
-        ctx.globalCompositeOperation = 'overlay';
-        ctx.globalAlpha = Math.min(0.32, activePostFxLayer.grain! * 0.28);
-        const pat = ctx.createPattern(tile, 'repeat');
-        if (pat) {
-          const ox = (this.frameCounter * 37) % 128;
-          const oy = (this.frameCounter * 53) % 128;
-          ctx.translate(-ox, -oy);
-          ctx.fillStyle = pat;
-          ctx.fillRect(ox, oy, w + 128, h + 128);
-        }
+        ctx.globalCompositeOperation =
+          tint.blendMode === 'normal' ? 'source-over' : tint.blendMode;
+        ctx.globalAlpha = tint.opacity;
+        ctx.fillStyle = tint.hex;
+        ctx.fillRect(0, 0, w, h);
         ctx.restore();
       }
-    }
 
-    if (activePostFxLayer && (activePostFxLayer.vignette ?? 0) > 0.02) {
-      const vig = activePostFxLayer.vignette!;
-      ctx.save();
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      const grad = ctx.createRadialGradient(
-        w / 2,
-        h / 2,
-        Math.min(w, h) * (0.48 - vig * 0.18),
-        w / 2,
-        h / 2,
-        Math.max(w, h) * 0.72
-      );
-      grad.addColorStop(0, 'rgba(0,0,0,0)');
-      grad.addColorStop(1, `rgba(0,0,0,${Math.min(0.85, vig * 0.78).toFixed(2)})`);
-      ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, w, h);
-      ctx.restore();
+      if (activePostFxLayer && (activePostFxLayer.grain ?? 0) > 0.02) {
+        const tile = this.ensureGrainTile();
+        if (tile) {
+          ctx.save();
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.globalCompositeOperation = 'overlay';
+          ctx.globalAlpha = Math.min(0.32, activePostFxLayer.grain! * 0.28);
+          const pat = ctx.createPattern(tile, 'repeat');
+          if (pat) {
+            const ox = (this.frameCounter * 37) % 128;
+            const oy = (this.frameCounter * 53) % 128;
+            ctx.translate(-ox, -oy);
+            ctx.fillStyle = pat;
+            ctx.fillRect(ox, oy, w + 128, h + 128);
+          }
+          ctx.restore();
+        }
+      }
+
+      if (activePostFxLayer && (activePostFxLayer.vignette ?? 0) > 0.02) {
+        const vig = activePostFxLayer.vignette!;
+        ctx.save();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        const grad = ctx.createRadialGradient(
+          w / 2,
+          h / 2,
+          Math.min(w, h) * (0.48 - vig * 0.18),
+          w / 2,
+          h / 2,
+          Math.max(w, h) * 0.72
+        );
+        grad.addColorStop(0, 'rgba(0,0,0,0)');
+        grad.addColorStop(1, `rgba(0,0,0,${Math.min(0.85, vig * 0.78).toFixed(2)})`);
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, w, h);
+        ctx.restore();
+      }
+
+      if (activeMask) {
+        this.applyCanvas2dMask(activeMask, w, h);
+      }
     }
 
     // 1c. Screen-space Optical Transition Overlays (Dip White, Light Leak, Film Burn, Audio Sweep)
@@ -816,14 +907,18 @@ export class BrowserGpuCompositor implements GpuCompositor<HTMLCanvasElement, Br
       }
     }
 
-    // 2. Present via active hardware backend (WebGPU -> WebGL2 -> Canvas2D)
+    // 2. Present via active hardware backend (WebGPU WGSL 3D LUT -> WebGL2 -> Canvas2D)
     const grade = primaryColorLayer || {
       exposure: 0,
       contrast: 1,
       saturation: 1,
       temperature: 0,
+      tint: 0,
       glow: 0,
       opacity: 1,
+      lift: [0, 0, 0] as [number, number, number],
+      gamma: [1, 1, 1] as [number, number, number],
+      gain: [1, 1, 1] as [number, number, number],
     };
 
     if (this.backend === 'webgpu' && this.gpuDevice && this.gpuContext && this.gpuPipeline) {
@@ -838,16 +933,46 @@ export class BrowserGpuCompositor implements GpuCompositor<HTMLCanvasElement, Br
           { texture: tex },
           [w, h]
         );
-        const uniforms = new Float32Array([
-          grade.exposure,
-          grade.contrast,
-          grade.saturation,
-          grade.temperature,
-          grade.glow,
-          1.0,
-          0,
-          0,
-        ]);
+        const activeLut = activePostFxLayer?.activeLut ?? null;
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const lutTex = this.ensureWebGpuLutTexture(activeLut ? activeLut.lut : null) as any;
+
+        const trCode =
+          activeTransitionFx?.type === 'Dip_To_Black'
+            ? 2
+            : activeTransitionFx?.type === 'Dip_To_White'
+            ? 3
+            : activeTransitionFx?.type === 'Light_Leak'
+            ? 5
+            : activeTransitionFx?.type === 'Film_Burn'
+            ? 6
+            : activeTransitionFx?.type === 'Glitch_RGB'
+            ? 7
+            : 0;
+
+        const uniforms = packFullWgslUniforms({
+          exposure: grade.exposure,
+          contrast: grade.contrast,
+          saturation: grade.saturation,
+          temperature: grade.temperature,
+          tint: grade.tint ?? 0,
+          glow: grade.glow,
+          vignette: activePostFxLayer?.vignette ?? 0,
+          grain: activePostFxLayer?.grain ?? 0,
+          sharpen: activePostFxLayer?.sharpen ?? 0,
+          rgbSplit: activePostFxLayer?.rgbSplit ?? 0,
+          opacity: 1.0,
+          lutIntensity: activeLut ? activeLut.intensity : 0,
+          lift: grade.lift ?? [0, 0, 0],
+          gamma: grade.gamma ?? [1, 1, 1],
+          gain: grade.gain ?? [1, 1, 1],
+          width: w,
+          height: h,
+          frameIndex: this.frameCounter,
+          transitionCode: trCode,
+          transitionProgress: activeTransitionFx?.progress ?? 0,
+          mask: activeMask,
+        });
         this.gpuDevice.queue.writeBuffer(this.gpuUniformBuffer, 0, uniforms);
 
         const bindGroup = this.gpuDevice.createBindGroup({
@@ -855,7 +980,8 @@ export class BrowserGpuCompositor implements GpuCompositor<HTMLCanvasElement, Br
           entries: [
             { binding: 0, resource: this.gpuSampler },
             { binding: 1, resource: tex.createView() },
-            { binding: 2, resource: { buffer: this.gpuUniformBuffer } },
+            { binding: 2, resource: lutTex.createView({ dimension: '3d' }) },
+            { binding: 3, resource: { buffer: this.gpuUniformBuffer } },
           ],
         });
 

@@ -24,6 +24,7 @@ import {
   MediaReference,
   OtioClip,
   OtioTimeline,
+  SafeZonePreset,
   computeEffectiveClipParams,
   findClipById,
   getTimelineDuration,
@@ -374,6 +375,23 @@ export const SimpleWorkspace: React.FC<SimpleWorkspaceProps> = ({
                     <span>Add Title</span>
                   </button>
                 </div>
+                <div className="flex items-center justify-between gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onDispatch({
+                        type: 'ADD_CAPTION_BLOCK',
+                        startFrame: playheadFrame,
+                        durationFrames: fps * 3,
+                        text: 'New caption line',
+                      })
+                    }
+                    className="flex-1 inline-flex items-center justify-center gap-1 rounded-md bg-[#232836] hover:bg-[#2d3345] border border-[#343c50] px-2 py-1.5 text-[11px] font-medium text-white"
+                  >
+                    <Plus className="w-3 h-3 text-cyan-300" />
+                    <span>Caption at Playhead</span>
+                  </button>
+                </div>
                 {transcript.map((seg) => (
                   <div
                     key={seg.id}
@@ -387,7 +405,19 @@ export const SimpleWorkspace: React.FC<SimpleWorkspaceProps> = ({
                       >
                         {toTimecode(seg.start, true)} → {toTimecode(seg.end, true)}
                       </button>
-                      <span>{Math.round(seg.confidence * 100)}%</span>
+                      <div className="flex items-center gap-1.5">
+                        <span>{Math.round(seg.confidence * 100)}%</span>
+                        <button
+                          type="button"
+                          aria-label={`Delete caption ${seg.id}`}
+                          onClick={() =>
+                            onDispatch({ type: 'DELETE_CAPTION_BLOCK', segmentId: seg.id })
+                          }
+                          className="text-[#8e97ab] hover:text-red-400"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
                     </div>
                     <input
                       type="text"
@@ -516,7 +546,7 @@ export const SimpleWorkspace: React.FC<SimpleWorkspaceProps> = ({
 
         {/* Center/Right Program Monitor + Aspect Ratio Switcher + Macro Inspector Bar */}
         <section className="flex-1 flex flex-col min-w-0 min-h-0 bg-[#141518] px-5 py-3 gap-3 overflow-hidden">
-          {/* Aspect Ratio Segmented Switcher (matching reference 1 top center) */}
+          {/* Aspect Ratio Segmented Switcher + Safe-Zone Guide Selector */}
           <div className="flex items-center justify-center gap-3 shrink-0">
             <div
               role="group"
@@ -538,6 +568,29 @@ export const SimpleWorkspace: React.FC<SimpleWorkspaceProps> = ({
                 </button>
               ))}
             </div>
+
+            <select
+              aria-label="Simple Safe Zone Overlay"
+              value={settings.safeZoneOverlay || 'none'}
+              onChange={(e) =>
+                onDispatch({
+                  type: 'UPDATE_SETTINGS',
+                  patch: { safeZoneOverlay: e.target.value as SafeZonePreset },
+                })
+              }
+              title="Toggle Social Safe-Zone Guides (9:16 Reels/TikTok, 4:5 Feed, 1:1, 16:9)"
+              className={`rounded-lg bg-[#202229] border px-2.5 py-1 text-xs font-semibold transition-colors ${
+                settings.safeZoneOverlay && settings.safeZoneOverlay !== 'none'
+                  ? 'border-cyan-400/60 text-cyan-200'
+                  : 'border-[#2c303c] text-[#9aa2b4]'
+              }`}
+            >
+              <option value="none">Safe Zones: Off</option>
+              <option value="9:16">Safe: 9:16 Social</option>
+              <option value="4:5">Safe: 4:5 Feed</option>
+              <option value="1:1">Safe: 1:1 Square</option>
+              <option value="16:9">Safe: 16:9 Title</option>
+            </select>
           </div>
 
           {/* Program Monitor Viewport */}
@@ -789,6 +842,29 @@ export const SimpleWorkspace: React.FC<SimpleWorkspaceProps> = ({
                     >
                       {toTimecode(rationalTime(sec * fps, fps), true)}
                     </div>
+                  );
+                })}
+                {/* Beat & Timeline Markers on Simple Ruler */}
+                {timeline.metadata['cutcraft.markers'].map((mk) => {
+                  const isBeat = Boolean(mk.metadata?.isBeat);
+                  return (
+                    <button
+                      key={mk.id}
+                      type="button"
+                      title={mk.name}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onSeekFrame(mk.marked_range.start_time.value);
+                      }}
+                      style={{
+                        left: `${(mk.marked_range.start_time.value / fps) * zoomPxPerSec}px`,
+                      }}
+                      className={
+                        isBeat
+                          ? 'absolute bottom-0.5 -translate-x-1/2 w-2 h-2 rotate-45 bg-cyan-300 border border-cyan-950'
+                          : 'absolute bottom-0.5 -translate-x-1/2 w-2 h-2 rotate-45 bg-amber-400 border border-black'
+                      }
+                    />
                   );
                 })}
               </div>

@@ -20,9 +20,11 @@ import {
   ShortcutProfileId,
   evaluatePresetStack,
 } from './presetRegistry';
+import type { SpeedRampConfig } from './speedRamp';
 
 export type TrackKind = 'Video' | 'Audio';
 export type AspectRatioPreset = '16:9' | '9:16' | '1:1';
+export type SafeZonePreset = 'none' | '9:16' | '4:5' | '1:1' | '16:9';
 export type PreviewResolution = '1/4' | '1/2' | 'Full';
 export type EasingMode = 'linear' | 'ease-in' | 'ease-out' | 'ease-in-out' | 'bezier';
 
@@ -55,6 +57,24 @@ export interface ClipColorGrade {
   tint: number; // -1..1
   glow: number; // 0..1
   aiAutoEnhance: boolean;
+  /** 3-way Lift RGB offset [-0.5..0.5], neutral [0,0,0] */
+  lift?: [number, number, number];
+  /** 3-way Gamma RGB power [0.3..2.5], neutral [1,1,1] */
+  gamma?: [number, number, number];
+  /** 3-way Gain RGB multiplier [0.2..2.5], neutral [1,1,1] */
+  gain?: [number, number, number];
+}
+
+export interface ClipMaskSettings {
+  enabled: boolean;
+  shape: 'circle' | 'rectangle' | 'linear';
+  centerX: number; // 0..1
+  centerY: number; // 0..1
+  width: number; // 0.05..1
+  height: number; // 0.05..1
+  rotationDeg: number; // -180..180
+  feather: number; // 0..1
+  invert: boolean;
 }
 
 export interface ClipAudioSettings {
@@ -90,6 +110,8 @@ export interface ProClipMetadata {
   color: ClipColorGrade;
   audio: ClipAudioSettings;
   speed: number; // 0.25..4
+  speedRamp?: SpeedRampConfig;
+  mask?: ClipMaskSettings;
   keyframes: Record<string, Keyframe[]>; // property name e.g. 'opacity', 'scaleX', 'positionX', 'volume'
   textOverlay?: TextOverlayStyle;
 }
@@ -273,6 +295,7 @@ export interface ProjectSettings {
   linkSelection: boolean;
   masterVolume: number;
   masterMuted: boolean;
+  safeZoneOverlay?: SafeZonePreset;
 }
 
 export interface OtioTimeline {
@@ -319,6 +342,9 @@ export function defaultProMetadata(overrides?: Partial<ProClipMetadata>): ProCli
       tint: 0,
       glow: 0,
       aiAutoEnhance: false,
+      lift: [0, 0, 0],
+      gamma: [1, 1, 1],
+      gain: [1, 1, 1],
       ...(overrides?.color || {}),
     },
     audio: {
@@ -336,6 +362,8 @@ export function defaultProMetadata(overrides?: Partial<ProClipMetadata>): ProCli
       ...(overrides?.audio || {}),
     },
     speed: overrides?.speed ?? 1,
+    ...(overrides?.speedRamp ? { speedRamp: overrides.speedRamp } : {}),
+    ...(overrides?.mask ? { mask: overrides.mask } : {}),
     keyframes: overrides?.keyframes || {},
     ...(overrides?.textOverlay ? { textOverlay: overrides.textOverlay } : {}),
   };
@@ -416,6 +444,8 @@ export interface EffectiveClipParams {
   volume: number;
   pan: number;
   speed: number;
+  speedRamp?: SpeedRampConfig;
+  mask?: ClipMaskSettings;
   autoDuck: boolean;
   stylePreset: string | null;
   presetFx: EvaluatedPresetStackOutput;
@@ -505,6 +535,9 @@ export function computeEffectiveClipParams(
     saturation,
     temperature,
     glow: Math.max(0, Math.min(1, pro.color.glow + simple.glowOffset + presetFx.glowDelta)),
+    lift: pro.color.lift ?? [0, 0, 0],
+    gamma: pro.color.gamma ?? [1, 1, 1],
+    gain: pro.color.gain ?? [1, 1, 1],
   };
 
   const baseVol = evaluateKeyframedValue(pro.audio.volume, kf.volume, localFrame);
@@ -549,6 +582,8 @@ export function computeEffectiveClipParams(
     volume,
     pan: pro.audio.pan,
     speed,
+    speedRamp: pro.speedRamp,
+    mask: pro.mask,
     autoDuck,
     stylePreset: simple.stylePreset,
     presetFx,

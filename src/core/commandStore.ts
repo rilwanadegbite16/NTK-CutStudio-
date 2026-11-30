@@ -16,6 +16,7 @@ import {
   AspectRatioPreset,
   ClipAudioSettings,
   ClipColorGrade,
+  ClipMaskSettings,
   ClipTransform,
   EasingMode,
   Keyframe,
@@ -27,6 +28,7 @@ import {
   OtioTrack,
   OtioTransition,
   PreviewResolution,
+  SafeZonePreset,
   SimpleClipModifiers,
   TrackHeaderState,
   TrackKind,
@@ -65,6 +67,7 @@ import {
   ShortcutProfileId,
   createPresetStackItemFromDef,
 } from './presetRegistry';
+import { SpeedRampConfig } from './speedRamp';
 
 export interface ClipAttributeSnapshot {
   sourceClipName: string;
@@ -265,6 +268,7 @@ export type EditCommand =
         linkSelection?: boolean;
         masterVolume?: number;
         masterMuted?: boolean;
+        safeZoneOverlay?: SafeZonePreset;
       };
     }
   | {
@@ -351,6 +355,57 @@ export type EditCommand =
   | {
       type: 'SET_SHORTCUT_PROFILE';
       profile: ShortcutProfileId;
+    }
+  | {
+      type: 'SET_PRESET_KEYFRAME';
+      clipId: string;
+      itemId: string;
+      paramKey: string;
+      frame: number;
+      value: number;
+      easing?: EasingMode;
+      handles?: [number, number, number, number];
+    }
+  | {
+      type: 'REMOVE_PRESET_KEYFRAME';
+      clipId: string;
+      itemId: string;
+      paramKey: string;
+      keyframeId: string;
+    }
+  | {
+      type: 'SET_PRESET_KEYFRAME_EASING';
+      clipId: string;
+      itemId: string;
+      paramKey: string;
+      keyframeId: string;
+      easing: EasingMode;
+      handles?: [number, number, number, number];
+    }
+  | {
+      type: 'UPDATE_CLIP_MASK';
+      clipId: string;
+      mask: Partial<ClipMaskSettings>;
+    }
+  | {
+      type: 'SET_CLIP_SPEED_RAMP';
+      clipId: string;
+      speedRamp: SpeedRampConfig | null;
+    }
+  | {
+      type: 'APPLY_BEAT_MARKERS';
+      markers: OtioMarker[];
+      clearPreviousBeats?: boolean;
+    }
+  | {
+      type: 'ADD_CAPTION_BLOCK';
+      startFrame: number;
+      durationFrames: number;
+      text: string;
+    }
+  | {
+      type: 'DELETE_CAPTION_BLOCK';
+      segmentId: string;
     }
   | {
       type: 'REPLACE_TIMELINE';
@@ -1369,6 +1424,7 @@ export function executeCommand(
       if (cmd.patch.linkSelection !== undefined) settings.linkSelection = cmd.patch.linkSelection;
       if (cmd.patch.masterVolume !== undefined) settings.masterVolume = cmd.patch.masterVolume;
       if (cmd.patch.masterMuted !== undefined) settings.masterMuted = cmd.patch.masterMuted;
+      if (cmd.patch.safeZoneOverlay !== undefined) settings.safeZoneOverlay = cmd.patch.safeZoneOverlay;
       return { next, changed: true, label: 'Update Project Settings' };
     }
 
@@ -2014,6 +2070,141 @@ export function executeCommand(
     case 'SET_SHORTCUT_PROFILE': {
       next.metadata['ntkcutstudio.shortcutProfile'] = cmd.profile;
       return { next, changed: true, label: `Switch Shortcuts: ${cmd.profile}` };
+    }
+
+    case 'SET_PRESET_KEYFRAME': {
+      const found = findClipById(next, cmd.clipId);
+      if (!found) return { next: current, changed: false, label: 'Set Preset Keyframe' };
+      const stack = found.clip.metadata['ntkcutstudio.presetStack'] || [];
+      const item = stack.find((s) => s.id === cmd.itemId);
+      if (!item) return { next: current, changed: false, label: 'Set Preset Keyframe' };
+      if (!item.keyframes) item.keyframes = {};
+      const list = item.keyframes[cmd.paramKey] || [];
+      const clampedFrame = Math.max(
+        0,
+        Math.min(found.clip.source_range.duration.value, Math.round(cmd.frame))
+      );
+      const existing = list.find((k) => k.time.value === clampedFrame);
+      if (existing) {
+        existing.value = cmd.value;
+        if (cmd.easing) existing.easing = cmd.easing;
+        if (cmd.handles) existing.handles = cmd.handles;
+      } else {
+        list.push({
+          id: nextId('pkf'),
+          time: { OTIO_SCHEMA: 'RationalTime.1', value: clampedFrame, rate: fps },
+          value: cmd.value,
+          easing: cmd.easing || 'bezier',
+          handles: cmd.handles || [0.42, 0, 0.58, 1],
+        });
+        list.sort((a, b) => a.time.value - b.time.value);
+      }
+      item.keyframes[cmd.paramKey] = list;
+      found.clip.metadata['cutcraft.pro'].hasProEdits = true;
+      return { next, changed: true, label: `Keyframe ${item.name} (${cmd.paramKey})` };
+    }
+
+    case 'REMOVE_PRESET_KEYFRAME': {
+      const found = findClipById(next, cmd.clipId);
+      if (!found) return { next: current, changed: false, label: 'Remove Preset Keyframe' };
+      const stack = found.clip.metadata['ntkcutstudio.presetStack'] || [];
+      const item = stack.find((s) => s.id === cmd.itemId);
+      if (!item || !item.keyframes?.[cmd.paramKey]) {
+        return { next: current, changed: false, label: 'Remove Preset Keyframe' };
+      }
+      item.keyframes[cmd.paramKey] = item.keyframes[cmd.paramKey].filter(
+        (k) => k.id !== cmd.keyframeId
+      );
+      return { next, changed: true, label: `Remove Preset Keyframe` };
+    }
+
+    case 'SET_PRESET_KEYFRAME_EASING': {
+      const found = findClipById(next, cmd.clipId);
+      if (!found) return { next: current, changed: false, label: 'Set Preset Keyframe Easing' };
+      const stack = found.clip.metadata['ntkcutstudio.presetStack'] || [];
+      const item = stack.find((s) => s.id === cmd.itemId);
+      const kf = item?.keyframes?.[cmd.paramKey]?.find((k) => k.id === cmd.keyframeId);
+      if (!kf) return { next: current, changed: false, label: 'Set Preset Keyframe Easing' };
+      kf.easing = cmd.easing;
+      if (cmd.handles) kf.handles = cmd.handles;
+      return { next, changed: true, label: `Preset Easing: ${cmd.easing}` };
+    }
+
+    case 'UPDATE_CLIP_MASK': {
+      const found = findClipById(next, cmd.clipId);
+      if (!found) return { next: current, changed: false, label: 'Update Mask' };
+      const pro = found.clip.metadata['cutcraft.pro'];
+      const baseMask: ClipMaskSettings = pro.mask || {
+        enabled: false,
+        shape: 'circle',
+        centerX: 0.5,
+        centerY: 0.5,
+        width: 0.65,
+        height: 0.65,
+        rotationDeg: 0,
+        feather: 0.15,
+        invert: false,
+      };
+      pro.mask = { ...baseMask, ...cmd.mask };
+      pro.hasProEdits = true;
+      found.clip.metadata['ntkcutstudio.pro'] = pro;
+      return { next, changed: true, label: `Mask (${pro.mask.shape}) on ${found.clip.name}` };
+    }
+
+    case 'SET_CLIP_SPEED_RAMP': {
+      const found = findClipById(next, cmd.clipId);
+      if (!found) return { next: current, changed: false, label: 'Speed Ramp' };
+      const pro = found.clip.metadata['cutcraft.pro'];
+      if (cmd.speedRamp === null) {
+        delete pro.speedRamp;
+      } else {
+        pro.speedRamp = JSON.parse(JSON.stringify(cmd.speedRamp));
+        pro.hasProEdits = true;
+      }
+      found.clip.metadata['ntkcutstudio.pro'] = pro;
+      return {
+        next,
+        changed: true,
+        label: cmd.speedRamp ? `Speed Ramp (${cmd.speedRamp.presetId})` : 'Clear Speed Ramp',
+      };
+    }
+
+    case 'APPLY_BEAT_MARKERS': {
+      const existing = next.metadata['cutcraft.markers'] || [];
+      const preserved =
+        cmd.clearPreviousBeats !== false
+          ? existing.filter((m) => !m.metadata?.isBeat)
+          : existing;
+      next.metadata['cutcraft.markers'] = [...preserved, ...cmd.markers];
+      return {
+        next,
+        changed: true,
+        label: `Detect ${cmd.markers.length} Beat Markers`,
+      };
+    }
+
+    case 'ADD_CAPTION_BLOCK': {
+      const start = Math.max(0, Math.round(cmd.startFrame));
+      const dur = Math.max(15, Math.round(cmd.durationFrames));
+      const newSeg: TranscriptSegment = {
+        id: nextId('cap-seg'),
+        start: rationalTime(start, fps),
+        end: rationalTime(start + dur, fps),
+        text: cmd.text.trim() || 'New caption...',
+        confidence: 1,
+      };
+      const updatedSegments = [...next.metadata['cutcraft.transcript'], newSeg].sort(
+        (a, b) => a.start.value - b.start.value
+      );
+      return executeCommand(next, { type: 'AI_APPLY_CAPTIONS', segments: updatedSegments });
+    }
+
+    case 'DELETE_CAPTION_BLOCK': {
+      const filtered = next.metadata['cutcraft.transcript'].filter((s) => s.id !== cmd.segmentId);
+      if (filtered.length === next.metadata['cutcraft.transcript'].length) {
+        return { next: current, changed: false, label: 'Delete Caption' };
+      }
+      return executeCommand(next, { type: 'AI_APPLY_CAPTIONS', segments: filtered });
     }
   }
 }

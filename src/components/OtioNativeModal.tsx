@@ -6,7 +6,7 @@ import {
   deserializeOTIO,
   serializeOTIO,
 } from '../core/otioSchema';
-import { parseSRT, serializeSRT } from '../core/srt';
+import { parseSubtitles, serializeSRT, serializeVTT } from '../core/srt';
 
 interface OtioNativeModalProps {
   timeline: OtioTimeline;
@@ -19,13 +19,18 @@ interface OtioNativeModalProps {
 const RUST_SCAFFOLD_SUMMARY = `native-antigravity/
 ├── Cargo.toml                     # Workspace manifest (edition 2021)
 ├── ARCHITECTURE.md                # wgpu + FFmpeg + WinUI/GTK4/SwiftUI/Compose guide
-└── crates/nle-core/
-    ├── Cargo.toml                 # serde + serde_json + thiserror
-    └── src/
-        ├── lib.rs                 # Shared native kernel exports
-        ├── rational_time.rs       # Exact i64/i128 RationalTime & TimeRange (zero float drift)
-        ├── otio_model.rs          # OpenTimelineIO 1:1 Serde structs (Pro + Simple layers)
-        └── command_stack.rs       # Deterministic Undo/Redo + Sync-Lock ripple commands`;
+└── crates/
+    ├── nle-core/
+    │   ├── Cargo.toml             # serde + serde_json + thiserror
+    │   └── src/
+    │       ├── lib.rs             # Shared native kernel exports
+    │       ├── rational_time.rs   # Exact i64/i128 RationalTime & TimeRange
+    │       ├── otio_model.rs      # OpenTimelineIO 1:1 Serde structs
+    │       └── command_stack.rs   # Deterministic Undo/Redo + Sync-Lock commands
+    └── nle-render/
+        ├── Cargo.toml             # bytemuck Pod 128-byte CompositorUniforms
+        ├── shaders/compositor.wgsl# Shared 3D LUT + Lift/Gamma/Gain + Mask WGSL
+        └── src/lib.rs             # Exact 1:1 uniform & 3D LUT texture uploader`;
 
 export const OtioNativeModal: React.FC<OtioNativeModalProps> = ({
   timeline,
@@ -35,12 +40,14 @@ export const OtioNativeModal: React.FC<OtioNativeModalProps> = ({
   onClose,
 }) => {
   const [tab, setTab] = useState<'otio' | 'srt' | 'native'>('otio');
+  const [subFormat, setSubFormat] = useState<'srt' | 'vtt'>('srt');
   const [importError, setImportError] = useState<string | null>(null);
   const [importSuccess, setImportSuccess] = useState<string | null>(null);
 
   const otioJson = serializeOTIO(timeline);
   const fps = timeline.metadata['cutcraft.settings'].fps;
   const srtText = serializeSRT(timeline.metadata['cutcraft.transcript']);
+  const vttText = serializeVTT(timeline.metadata['cutcraft.transcript']);
 
   const handleDownloadOtio = () => {
     const blob = new Blob([otioJson], { type: 'application/json' });
@@ -52,14 +59,18 @@ export const OtioNativeModal: React.FC<OtioNativeModalProps> = ({
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
-  const handleDownloadSrt = () => {
-    const blob = new Blob([srtText || '1\n00:00:00,000 --> 00:00:03,000\nNo captions yet.\n'], {
-      type: 'text/plain;charset=utf-8',
+  const handleDownloadSubtitles = (format: 'srt' | 'vtt') => {
+    const content =
+      format === 'vtt'
+        ? vttText
+        : srtText || '1\n00:00:00,000 --> 00:00:03,000\nNo captions yet.\n';
+    const blob = new Blob([content], {
+      type: format === 'vtt' ? 'text/vtt;charset=utf-8' : 'text/plain;charset=utf-8',
     });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${timeline.name.replace(/[^a-zA-Z0-9_-]/g, '_')}.srt`;
+    a.download = `${timeline.name.replace(/[^a-zA-Z0-9_-]/g, '_')}.${format}`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
@@ -79,22 +90,22 @@ export const OtioNativeModal: React.FC<OtioNativeModalProps> = ({
     }
   };
 
-  const handleSrtUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleSubtitleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     setImportError(null);
     setImportSuccess(null);
     const file = e.target.files?.[0];
     if (!file) return;
     try {
       const text = await file.text();
-      const segments = parseSRT(text, fps);
+      const segments = parseSubtitles(text, fps);
       if (segments.length === 0) {
-        setImportError('No valid subtitle cues found in the selected .srt file.');
+        setImportError('No valid subtitle cues found in the selected .srt or .vtt file.');
         return;
       }
       onImportSrt(segments);
       setImportSuccess(`Imported ${segments.length} synced subtitle cues from ${file.name}.`);
     } catch (err) {
-      setImportError(err instanceof Error ? err.message : 'Failed to parse .srt subtitle file.');
+      setImportError(err instanceof Error ? err.message : 'Failed to parse subtitle file.');
     }
   };
 
@@ -110,7 +121,7 @@ export const OtioNativeModal: React.FC<OtioNativeModalProps> = ({
           <div className="flex items-center gap-2">
             <FileJson className="w-4 h-4 text-blue-400" />
             <h2 id="otio-modal-title" className="text-sm font-semibold text-white">
-              OpenTimelineIO, Subtitles (.srt) &amp; Native Handoff
+              OpenTimelineIO, Subtitles (.srt / .vtt) &amp; Native Handoff
             </h2>
           </div>
           <button
@@ -145,7 +156,7 @@ export const OtioNativeModal: React.FC<OtioNativeModalProps> = ({
             }`}
           >
             <Captions className="w-3.5 h-3.5" />
-            <span>Subtitles (.srt)</span>
+            <span>Subtitles (.srt / .vtt)</span>
           </button>
           <button
             type="button"
@@ -208,27 +219,58 @@ export const OtioNativeModal: React.FC<OtioNativeModalProps> = ({
           ) : tab === 'srt' ? (
             <>
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="text-xs text-[#9ba4b8]">
-                  SubRip (.srt) synced at <span className="font-mono-tabular text-blue-300">{fps} fps</span> · {timeline.metadata['cutcraft.transcript'].length} cues
+                <div className="flex items-center gap-2">
+                  <div className="inline-flex rounded-md border border-[#2e3546] bg-[#101319] p-0.5 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setSubFormat('srt')}
+                      className={`px-2 py-0.5 rounded font-medium ${
+                        subFormat === 'srt' ? 'bg-blue-600 text-white' : 'text-[#8e98ad] hover:text-white'
+                      }`}
+                    >
+                      .SRT
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSubFormat('vtt')}
+                      className={`px-2 py-0.5 rounded font-medium ${
+                        subFormat === 'vtt' ? 'bg-blue-600 text-white' : 'text-[#8e98ad] hover:text-white'
+                      }`}
+                    >
+                      .VTT (WebVTT)
+                    </button>
+                  </div>
+                  <span className="text-xs text-[#9ba4b8]">
+                    Synced at <span className="font-mono-tabular text-blue-300">{fps} fps</span> ·{' '}
+                    {timeline.metadata['cutcraft.transcript'].length} cues
+                  </span>
                 </div>
                 <div className="flex items-center gap-2">
                   <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#32394a] bg-[#212633] hover:bg-[#2b3142] text-xs font-medium text-[#e0e4ee] cursor-pointer transition-colors">
                     <Upload className="w-3.5 h-3.5 text-blue-400" />
-                    <span>Import .srt</span>
+                    <span>Import .srt / .vtt</span>
                     <input
                       type="file"
-                      accept=".srt,text/plain"
-                      onChange={handleSrtUpload}
+                      accept=".srt,.vtt,text/vtt,text/plain"
+                      onChange={handleSubtitleUpload}
                       className="hidden"
                     />
                   </label>
                   <button
                     type="button"
-                    onClick={handleDownloadSrt}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white transition-colors"
+                    onClick={() => handleDownloadSubtitles('srt')}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#252b38] hover:bg-[#31394a] text-xs font-medium text-[#e0e5f2] transition-colors"
                   >
                     <Download className="w-3.5 h-3.5" />
-                    <span>Export .srt</span>
+                    <span>.srt</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDownloadSubtitles('vtt')}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white transition-colors"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>.vtt</span>
                   </button>
                 </div>
               </div>
@@ -245,7 +287,8 @@ export const OtioNativeModal: React.FC<OtioNativeModalProps> = ({
               )}
 
               <pre className="rounded-lg border border-[#262c3a] bg-[#0e1016] p-3 text-[11px] font-mono-tabular text-[#b8c4db] overflow-auto max-h-[340px]">
-                {srtText || 'No captions on timeline yet. Use Auto-Captions or Import .srt to add subtitles.'}
+                {(subFormat === 'vtt' ? vttText : srtText) ||
+                  'No captions on timeline yet. Use Auto-Captions or Import .srt / .vtt to add subtitles.'}
               </pre>
             </>
           ) : (
@@ -254,12 +297,11 @@ export const OtioNativeModal: React.FC<OtioNativeModalProps> = ({
                 <Cpu className="w-4 h-4 text-blue-400 shrink-0 mt-0.5" />
                 <div>
                   <div className="font-semibold text-white mb-1">
-                    True Native Rust + wgpu + OS/Mobile Toolkits (Zero Browser Wrapper)
+                    True Native Rust + wgpu + Shared WGSL Shaders (Zero Browser Wrapper)
                   </div>
                   <p className="text-[#9aa6be] leading-relaxed">
                     The <code className="text-blue-300">/native-antigravity</code> workspace contains the direct Rust port of
-                    <code className="text-blue-300"> rational_time.rs</code>, <code className="text-blue-300">otio_model.rs</code>, and
-                    <code className="text-blue-300"> command_stack.rs</code>. Projects exported as <code>.otio</code> open natively with zero conversion.
+                    <code className="text-blue-300"> nle-core</code> plus <code className="text-blue-300">nle-render</code> sharing the exact 128-byte uniform layout and <code className="text-blue-300">compositor.wgsl</code> 3D LUT, Lift/Gamma/Gain &amp; Mask shader.
                   </p>
                 </div>
               </div>
@@ -276,9 +318,9 @@ export const OtioNativeModal: React.FC<OtioNativeModalProps> = ({
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
                 <div className="rounded-lg border border-[#262c3a] bg-[#1a1e27] p-3">
-                  <div className="font-semibold text-white mb-1">GPU & Media Pipeline</div>
+                  <div className="font-semibold text-white mb-1">GPU &amp; Media Pipeline</div>
                   <p className="text-[#9ca6ba] leading-relaxed">
-                    <code>wgpu</code> (DX12 / Vulkan / Metal) reusing our WGSL grading shaders, paired with <code>ffmpeg-next</code> hardware decode (NVDEC/VideoToolbox/MediaCodec/VA-API) and <code>cpal</code> audio clock.
+                    <code>wgpu</code> (DX12 / Vulkan / Metal) reusing <code>nle-render/shaders/compositor.wgsl</code>, paired with <code>ffmpeg-next</code> hardware decode and <code>cpal</code> audio clock.
                   </p>
                 </div>
                 <div className="rounded-lg border border-[#262c3a] bg-[#1a1e27] p-3">

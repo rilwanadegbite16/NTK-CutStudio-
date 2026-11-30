@@ -15,6 +15,7 @@ import {
   getTrackLayout,
 } from '../core/otioSchema';
 import { PresetStackItem } from '../core/presetRegistry';
+import { mapTimelineFrameToSourceFrame } from '../core/speedRamp';
 import { renderMediaFrameToCanvas } from './syntheticFootage';
 
 export function buildCompositorLayersAtFrame(
@@ -152,7 +153,13 @@ export function buildCompositorLayersAtFrame(
               contrast: incEff.color.contrast,
               saturation: incEff.color.saturation,
               temperature: incEff.color.temperature,
+              tint: incEff.color.tint,
               glow: incEff.color.glow,
+              lift: incEff.color.lift,
+              gamma: incEff.color.gamma,
+              gain: incEff.color.gain,
+              mask: incEff.mask,
+              localFrame: incLocal,
               vignette: incEff.presetFx.vignette,
               grain: incEff.presetFx.grain,
               sharpen: incEff.presetFx.sharpen,
@@ -255,8 +262,13 @@ export function buildCompositorLayersAtFrame(
           },
         });
       } else {
-        const sourceFrame =
-          clip.source_range.start_time.value + localFrame * eff.speed;
+        const mappedOffset = mapTimelineFrameToSourceFrame(
+          localFrame,
+          clip.source_range.duration.value,
+          eff.speed,
+          eff.speedRamp
+        );
+        const sourceFrame = clip.source_range.start_time.value + mappedOffset;
         const sourceSec = sourceFrame / fps;
         const frameCanvas = renderMediaFrameToCanvas(
           clip.media_reference,
@@ -293,7 +305,13 @@ export function buildCompositorLayersAtFrame(
           contrast: eff.color.contrast,
           saturation: eff.color.saturation,
           temperature: eff.color.temperature,
+          tint: eff.color.tint,
           glow: eff.color.glow,
+          lift: eff.color.lift,
+          gamma: eff.color.gamma,
+          gain: eff.color.gain,
+          mask: eff.mask,
+          localFrame,
           vignette: eff.presetFx.vignette,
           grain: eff.presetFx.grain,
           sharpen: eff.presetFx.sharpen,

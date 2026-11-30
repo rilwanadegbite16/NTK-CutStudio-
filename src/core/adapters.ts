@@ -6,6 +6,7 @@
 
 import {
   AspectRatioPreset,
+  ClipMaskSettings,
   MediaReference,
   OtioTimeline,
   PreviewResolution,
@@ -68,7 +69,13 @@ export interface CompositorLayer<TSurface = OpaqueFrameSurface> {
   contrast: number;
   saturation: number;
   temperature: number;
+  tint?: number;
   glow: number;
+  lift?: [number, number, number];
+  gamma?: [number, number, number];
+  gain?: [number, number, number];
+  mask?: ClipMaskSettings;
+  localFrame?: number;
   vignette?: number;
   grain?: number;
   sharpen?: number;

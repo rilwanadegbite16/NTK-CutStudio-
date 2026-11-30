@@ -1,0 +1,8 @@
+[package]
+name = "nle-render"
+version = "0.2.0"
+edition = "2021"
+description = "Shared wgpu WGSL grading, 3D LUT trilinear sampling, mask, and optical transition shaders for NTK CutStudio native builds"
+
+[dependencies]
+bytemuck = { version = "1.19", features = ["derive"] }

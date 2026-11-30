@@ -103,10 +103,18 @@ export interface TransitionPresetDefinition {
   audioSweep?: boolean;
 }
 
+export interface PresetKeyframe {
+  id: string;
+  time: { OTIO_SCHEMA: 'RationalTime.1'; value: number; rate: number };
+  value: number;
+  easing: 'linear' | 'ease-in' | 'ease-out' | 'ease-in-out' | 'bezier';
+  handles?: [number, number, number, number];
+}
+
 /**
  * One composable layer in a clip's or adjustment layer's ordered preset stack.
  * Supports Premiere/DaVinci/Filmora-style multi-preset stacking with independent
- * toggle, 0-100% intensity, blend mode, and parameter overrides.
+ * toggle, 0-100% intensity, blend mode, parameter overrides, and per-parameter Bezier keyframes.
  */
 export interface PresetStackItem {
   id: string;
@@ -119,6 +127,8 @@ export interface PresetStackItem {
   blendMode: PresetBlendMode;
   params: PresetEffectParams;
   customLut?: CubeLutData;
+  /** Optional Bezier keyframes keyed by 'intensity' or any numeric PresetEffectParams key */
+  keyframes?: Record<string, PresetKeyframe[]>;
 }
 
 /**
@@ -709,6 +719,27 @@ export const BUILT_IN_PRESETS: PresetDefinition[] = [
       audioAutoDuck: true,
     },
   },
+  {
+    id: 'preset-audio-voice-level-denoise',
+    name: 'Voice Level + De-Noise + Duck',
+    shortDesc: 'One-click dialogue cleanup: 90Hz rumble cut, de-noise, broadcast leveling & auto-duck.',
+    category: 'audio',
+    tags: ['denoise', 'leveling', 'voice', 'cleanup', 'ducking'],
+    previewGradient: 'linear-gradient(135deg, #059669 0%, #0ea5e9 100%)',
+    accentHex: '#10b981',
+    defaultIntensity: 100,
+    defaultBlendMode: 'normal',
+    params: {
+      audioHighPassHz: 90,
+      audioEqLowDb: -1.5,
+      audioEqMidDb: 2.8,
+      audioEqHighDb: 1.5,
+      audioCompressorThresholdDb: -24,
+      audioCompressorRatio: 4.2,
+      audioNoiseReduction: 0.72,
+      audioAutoDuck: true,
+    },
+  },
 ];
 
 // ============================================================================
@@ -866,10 +897,56 @@ function easeInOutQuad(t: number): number {
   return c < 0.5 ? 2 * c * c : 1 - Math.pow(-2 * c + 2, 2) / 2;
 }
 
+function evalPresetEasing(
+  t: number,
+  easing: PresetKeyframe['easing'],
+  handles: [number, number, number, number] = [0.25, 0.1, 0.25, 1]
+): number {
+  const c = Math.max(0, Math.min(1, t));
+  switch (easing) {
+    case 'linear':
+      return c;
+    case 'ease-in':
+      return c * c * c;
+    case 'ease-out':
+      return 1 - Math.pow(1 - c, 3);
+    case 'ease-in-out':
+      return c < 0.5 ? 4 * c * c * c : 1 - Math.pow(-2 * c + 2, 3) / 2;
+    case 'bezier': {
+      const [, y1, , y2] = handles;
+      const u = 1 - c;
+      return 3 * u * u * c * y1 + 3 * u * c * c * y2 + c * c * c;
+    }
+  }
+}
+
+export function evaluatePresetKeyframedValue(
+  baseValue: number,
+  keyframes: PresetKeyframe[] | undefined,
+  localFrame: number
+): number {
+  if (!keyframes || keyframes.length === 0) return baseValue;
+  const sorted = [...keyframes].sort((a, b) => a.time.value - b.time.value);
+  if (localFrame <= sorted[0].time.value) return sorted[0].value;
+  if (localFrame >= sorted[sorted.length - 1].time.value) {
+    return sorted[sorted.length - 1].value;
+  }
+  for (let i = 0; i < sorted.length - 1; i++) {
+    const k0 = sorted[i];
+    const k1 = sorted[i + 1];
+    if (localFrame >= k0.time.value && localFrame <= k1.time.value) {
+      const span = Math.max(1, k1.time.value - k0.time.value);
+      const t = (localFrame - k0.time.value) / span;
+      return k0.value + (k1.value - k0.value) * evalPresetEasing(t, k0.easing, k0.handles);
+    }
+  }
+  return baseValue;
+}
+
 /**
  * Evaluate an ordered stack of PresetStackItems (Clip stack + optional Adjustment Layer stack).
  * Order matters: later LUT/text/blend layers override or layer cleanly on top of earlier ones,
- * and every item is scaled by its independent 0..100% intensity slider.
+ * and every item supports animated per-parameter Bezier keyframes (intensity, vignette, rgbSplit, etc.).
  */
 export function evaluatePresetStack(
   stack: PresetStackItem[],
@@ -911,20 +988,43 @@ export function evaluatePresetStack(
 
   for (const item of stack) {
     if (!item.enabled) continue;
-    const strength = Math.max(0, Math.min(1, item.intensity / 100));
+    const kfMap = item.keyframes;
+    const animatedIntensity = evaluatePresetKeyframedValue(
+      item.intensity,
+      kfMap?.intensity,
+      localFrame
+    );
+    const strength = Math.max(0, Math.min(1, animatedIntensity / 100));
     if (strength <= 0.001) continue;
     const p = item.params;
 
-    if (p.exposure) exposureDelta += p.exposure * strength;
-    if (p.contrast) contrastMult *= Math.max(0.2, 1 + p.contrast * strength);
-    if (p.saturation) saturationMult *= Math.max(0, 1 + p.saturation * strength);
-    if (p.temperature) temperatureDelta += p.temperature * strength;
-    if (p.glow) glowDelta += p.glow * strength;
-    if (p.vignette) vignette = Math.min(1, vignette + p.vignette * strength);
-    if (p.grain) grain = Math.min(1, grain + p.grain * strength);
-    if (p.sharpen) sharpen = Math.min(1, sharpen + p.sharpen * strength);
-    if (p.rgbSplit) rgbSplit = Math.min(1, rgbSplit + p.rgbSplit * strength);
-    if (p.motionBlur) motionBlur = Math.min(1, motionBlur + p.motionBlur * strength);
+    const effNum = (key: keyof PresetEffectParams, fallback = 0): number => {
+      const base = typeof p[key] === 'number' ? (p[key] as number) : fallback;
+      const kfs = kfMap?.[String(key)];
+      return kfs && kfs.length > 0 ? evaluatePresetKeyframedValue(base, kfs, localFrame) : base;
+    };
+
+    const exposureVal = effNum('exposure', 0);
+    const contrastVal = effNum('contrast', 0);
+    const saturationVal = effNum('saturation', 0);
+    const temperatureVal = effNum('temperature', 0);
+    const glowVal = effNum('glow', 0);
+    const vignetteVal = effNum('vignette', 0);
+    const grainVal = effNum('grain', 0);
+    const sharpenVal = effNum('sharpen', 0);
+    const rgbSplitVal = effNum('rgbSplit', 0);
+    const motionBlurVal = effNum('motionBlur', 0);
+
+    if (exposureVal) exposureDelta += exposureVal * strength;
+    if (contrastVal) contrastMult *= Math.max(0.2, 1 + contrastVal * strength);
+    if (saturationVal) saturationMult *= Math.max(0, 1 + saturationVal * strength);
+    if (temperatureVal) temperatureDelta += temperatureVal * strength;
+    if (glowVal) glowDelta += glowVal * strength;
+    if (vignetteVal) vignette = Math.min(1, vignette + vignetteVal * strength);
+    if (grainVal) grain = Math.min(1, grain + grainVal * strength);
+    if (sharpenVal) sharpen = Math.min(1, sharpen + sharpenVal * strength);
+    if (rgbSplitVal) rgbSplit = Math.min(1, rgbSplit + rgbSplitVal * strength);
+    if (motionBlurVal) motionBlur = Math.min(1, motionBlur + motionBlurVal * strength);
 
     if (p.tintOverlayHex && item.blendMode !== 'normal') {
       tintOverlay = {

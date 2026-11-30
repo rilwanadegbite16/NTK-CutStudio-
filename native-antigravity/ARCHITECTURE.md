@@ -9,9 +9,10 @@ Every timeline invariant in the web/PWA prototype maps 1:1 to `nle-core`:
 - **`otio_model.rs`**: Serde-serializable OpenTimelineIO JSON tree (`Timeline.1` -> `Stack.1` -> `Track.1` -> `Clip.2` | `Gap.1` | `Transition.1` | nested `Stack.1`). Files exported as `.otio` from the browser PWA open directly in the native app without migration.
 - **`command_stack.rs`**: Deterministic `CommandStore` (`apply` / `undo` / `redo`) enforcing Dual-Mode zero-data-loss (`cutcraft.pro` vs `cutcraft.simple` namespaces) and implicit sync-lock across tracks on magnetic ripple edits.
 
-## 2. Native GPU Compositor (`wgpu` + Shared WGSL Shaders)
+## 2. Native GPU Compositor (`crates/nle-render` + Shared WGSL Shaders)
 
-The WGSL color grading & compositing shaders in `src/engine/gpuCompositor.ts` port directly into a `crates/nle-gpu` crate using **`wgpu`**:
+The production WGSL shader (`src/core/wgslPipeline.ts`) is mirrored 1:1 in **`crates/nle-render/shaders/compositor.wgsl`** with an identical 128-byte `#[repr(C)] CompositorUniforms` (`bytemuck::Pod`) buffer and 3D `Rgba8Unorm` LUT texture upload helper (`crates/nle-render/src/lib.rs`) using **`wgpu`**:
+- **Shared GPU Passes**: True trilinear 3D `.cube` LUT sampling (`textureSampleLevel` on `texture_3d<f32>`), 3-way Lift / Gamma / Gain color wheels, separable blur/glow & sharpen, procedural film grain, radial vignette, chromatic RGB split, feathered Shape/Linear/Radial masks (`circle`, `rectangle`, `linear` with invert), and transitions.
 - **Windows**: DirectX 12 / Vulkan backend (`wgpu::Backends::DX12 | VULKAN`)
 - **Linux**: Vulkan backend (`wgpu::Backends::VULKAN`)
 - **macOS / iOS**: Metal backend (`wgpu::Backends::METAL`)

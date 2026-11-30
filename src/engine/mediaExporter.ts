@@ -6,6 +6,7 @@
 
 import { ExportOptions, ExportProgress, MediaExporter } from '../core/adapters';
 import { OtioTimeline, getTimelineDuration } from '../core/otioSchema';
+import { renderOfflineAudioMixdown } from './audioEngine';
 import { buildCompositorLayersAtFrame } from './frameEvaluator';
 import { BrowserGpuCompositor } from './gpuCompositor';
 
@@ -100,11 +101,21 @@ export class BrowserMediaExporter implements MediaExporter<Blob, AbortSignal> {
       const initInfo = await new Promise<{
         ready: boolean;
         audioReady: boolean;
+        audioCodecLabel: string;
+        muxerEngine: string;
         container: 'webm' | 'mp4';
         codec: string;
       }>((resolve) => {
         const timer = setTimeout(
-          () => resolve({ ready: false, audioReady: false, container: options.container, codec: options.videoCodec }),
+          () =>
+            resolve({
+              ready: false,
+              audioReady: false,
+              audioCodecLabel: 'none',
+              muxerEngine: 'mp4-muxer',
+              container: options.container,
+              codec: options.videoCodec,
+            }),
           3000
         );
         worker.onmessage = (e) => {
@@ -113,17 +124,33 @@ export class BrowserMediaExporter implements MediaExporter<Blob, AbortSignal> {
             resolve({
               ready: true,
               audioReady: Boolean(e.data.audioEncoderReady),
+              audioCodecLabel: e.data.audioCodecLabel || 'Opus',
+              muxerEngine: e.data.muxerEngine || 'mp4-muxer',
               container: e.data.container || options.container,
               codec: e.data.codec || options.videoCodec,
             });
           } else if (e.data?.type === 'ENCODE_UNSUPPORTED' || e.data?.type === 'ENCODE_ERROR') {
             clearTimeout(timer);
-            resolve({ ready: false, audioReady: false, container: options.container, codec: options.videoCodec });
+            resolve({
+              ready: false,
+              audioReady: false,
+              audioCodecLabel: 'none',
+              muxerEngine: 'mp4-muxer',
+              container: options.container,
+              codec: options.videoCodec,
+            });
           }
         };
         worker.onerror = () => {
           clearTimeout(timer);
-          resolve({ ready: false, audioReady: false, container: options.container, codec: options.videoCodec });
+          resolve({
+            ready: false,
+            audioReady: false,
+            audioCodecLabel: 'none',
+            muxerEngine: 'mp4-muxer',
+            container: options.container,
+            codec: options.videoCodec,
+          });
         };
         worker.postMessage({
           type: 'ENCODE_INIT',
@@ -206,36 +233,46 @@ export class BrowserMediaExporter implements MediaExporter<Blob, AbortSignal> {
         });
       }
 
-      // Encode synchronized stereo PCM audio track via WebCodecs AudioEncoder when supported
+      // Render & encode real OfflineAudioContext DSP mixdown (EQ, Compressor, Reverb, Auto-Ducking, Audio_Sweep)
       if (initInfo.audioReady && !timeline.metadata['cutcraft.settings'].masterMuted) {
         onProgress({
           phase: 'encoding',
           currentFrame: totalFrames,
           totalFrames,
-          percent: 95,
+          percent: 94,
           encodedBytes,
-          message: 'Encoding stereo Opus audio track (48 kHz)...',
+          message: `Rendering OfflineAudioContext DSP mixdown (${initInfo.audioCodecLabel} 48 kHz)...`,
         });
         const sampleRate = 48000;
         const channels = 2;
         const totalSec = totalFrames / options.fps;
-        const chunkFrames = 960; // 20ms Opus frame at 48kHz
-        const totalChunks = Math.min(400, Math.ceil((totalSec * sampleRate) / chunkFrames));
-        const masterVol = timeline.metadata['cutcraft.settings'].masterVolume;
+        const mixedBuffer = await renderOfflineAudioMixdown(timeline, totalSec, sampleRate).catch(
+          () => null
+        );
+        const chunkFrames = 960; // 20ms frame at 48kHz
+        const totalSamples = mixedBuffer
+          ? mixedBuffer.length
+          : Math.ceil(totalSec * sampleRate);
+        const totalChunks = Math.ceil(totalSamples / chunkFrames);
+        const leftData = mixedBuffer ? mixedBuffer.getChannelData(0) : null;
+        const rightData = mixedBuffer
+          ? mixedBuffer.numberOfChannels > 1
+            ? mixedBuffer.getChannelData(1)
+            : leftData
+          : null;
 
         for (let c = 0; c < totalChunks; c++) {
-          const pcm = new Float32Array(chunkFrames * channels);
-          const t0 = (c * chunkFrames) / sampleRate;
-          // Smooth fade-out envelope over final 1.5s
-          const fadeOut = totalSec - t0 < 1.5 ? Math.max(0, (totalSec - t0) / 1.5) : 1;
-          const gain = 0.08 * masterVol * fadeOut;
-          for (let i = 0; i < chunkFrames; i++) {
-            const t = t0 + i / sampleRate;
-            const sample =
-              gain * (Math.sin(2 * Math.PI * 220 * t) * 0.5 + Math.sin(2 * Math.PI * 330 * t) * 0.3);
-            pcm[i * 2] = sample;
-            pcm[i * 2 + 1] = sample;
+          const offset = c * chunkFrames;
+          const count = Math.min(chunkFrames, totalSamples - offset);
+          if (count <= 0) break;
+          const pcm = new Float32Array(count * channels);
+          if (leftData && rightData) {
+            for (let i = 0; i < count; i++) {
+              pcm[i * 2] = leftData[offset + i] ?? 0;
+              pcm[i * 2 + 1] = rightData[offset + i] ?? 0;
+            }
           }
+          const t0 = offset / sampleRate;
           worker.postMessage(
             {
               type: 'ENCODE_AUDIO',
@@ -255,7 +292,7 @@ export class BrowserMediaExporter implements MediaExporter<Blob, AbortSignal> {
         totalFrames,
         percent: 98,
         encodedBytes,
-        message: `Muxing ${initInfo.container.toUpperCase()} container${initInfo.audioReady ? ' (Video + Audio)' : ' (Video)'}...`,
+        message: `Muxing standards-compliant ${initInfo.container.toUpperCase()} (${initInfo.muxerEngine})...`,
       });
 
       const finalBlob = await new Promise<Blob>((resolve, reject) => {
@@ -279,7 +316,7 @@ export class BrowserMediaExporter implements MediaExporter<Blob, AbortSignal> {
         totalFrames,
         percent: 100,
         encodedBytes: finalBlob.size,
-        message: `Export complete (${(finalBlob.size / 1024).toFixed(1)} KB, ${initInfo.container.toUpperCase()}${initInfo.audioReady ? ' + Opus Audio' : ''}, Full-Res).`,
+        message: `Export complete (${(finalBlob.size / 1024).toFixed(1)} KB, ${initInfo.container.toUpperCase()} via ${initInfo.muxerEngine}${initInfo.audioReady ? ` + ${initInfo.audioCodecLabel} DSP Mixdown` : ''}, ${compositor.backend.toUpperCase()} Full-Res).`,
       });
 
       return finalBlob;

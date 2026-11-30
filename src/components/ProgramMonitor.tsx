@@ -222,9 +222,67 @@ export const ProgramMonitor: React.FC<ProgramMonitorProps> = ({
           </div>
         )}
 
+        {/* Social Safe-Zone Overlay Guides (9:16 Reels/TikTok/Shorts, 4:5 IG, 1:1 Square, 16:9 Broadcast) */}
+        {settings.safeZoneOverlay && settings.safeZoneOverlay !== 'none' && (
+          <div
+            data-testid="safe-zone-overlay"
+            className="absolute inset-0 pointer-events-none z-20"
+          >
+            {settings.safeZoneOverlay === '9:16' && (
+              <>
+                {/* Top status / camera notch safe bar */}
+                <div className="absolute top-0 left-0 right-0 h-[11%] bg-rose-500/12 border-b border-dashed border-rose-400/70 flex items-end justify-center pb-0.5">
+                  <span className="text-[9px] font-mono-tabular text-rose-200/90 uppercase tracking-wider">
+                    Top UI Safe (11%)
+                  </span>
+                </div>
+                {/* Right social action icons rail (Like / Comment / Share) */}
+                <div className="absolute top-[38%] bottom-[22%] right-0 w-[15%] bg-rose-500/12 border-l border-dashed border-rose-400/70 flex items-center justify-center">
+                  <span className="text-[8px] font-mono-tabular text-rose-200/90 -rotate-90 whitespace-nowrap">
+                    Actions Rail
+                  </span>
+                </div>
+                {/* Bottom caption & handle exclusion zone */}
+                <div className="absolute bottom-0 left-0 right-0 h-[22%] bg-rose-500/15 border-t border-dashed border-rose-400/70 flex items-start justify-center pt-1">
+                  <span className="text-[9px] font-mono-tabular text-rose-200/90 uppercase tracking-wider">
+                    9:16 Reels / TikTok / Shorts Caption Safe
+                  </span>
+                </div>
+              </>
+            )}
+
+            {settings.safeZoneOverlay === '4:5' && (
+              <div className="absolute inset-y-0 left-1/2 -translate-x-1/2 h-full aspect-[4/5] max-w-full border-x-2 border-dashed border-amber-400/80 bg-transparent">
+                <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/70 text-[9px] font-mono-tabular text-amber-300">
+                  4:5 IG Feed Safe
+                </span>
+              </div>
+            )}
+
+            {settings.safeZoneOverlay === '1:1' && (
+              <div className="absolute inset-y-0 left-1/2 -translate-x-1/2 h-full aspect-square max-w-full border-2 border-dashed border-cyan-400/80">
+                <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/70 text-[9px] font-mono-tabular text-cyan-300">
+                  1:1 Square Safe
+                </span>
+              </div>
+            )}
+
+            {settings.safeZoneOverlay === '16:9' && (
+              <>
+                <div className="absolute inset-[5%] border border-dashed border-sky-400/70" />
+                <div className="absolute inset-[10%] border border-dashed border-emerald-400/80">
+                  <span className="absolute top-1 left-1.5 px-1 py-0.5 rounded bg-black/70 text-[9px] font-mono-tabular text-emerald-300">
+                    Title Safe (80%) · Action Safe (90%)
+                  </span>
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
         {/* Subtle Proxy Mode indicator on monitor corner when enabled */}
         {settings.useProxies && (
-          <div className="absolute top-2 left-2 px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 text-[10px] font-mono-tabular font-medium text-amber-200 pointer-events-none">
+          <div className="absolute top-2 left-2 px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 text-[10px] font-mono-tabular font-medium text-amber-200 pointer-events-none z-30">
             PROXY ({settings.previewResolution})
           </div>
         )}

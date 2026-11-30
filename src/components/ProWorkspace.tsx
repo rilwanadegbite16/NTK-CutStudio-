@@ -39,10 +39,12 @@ import { SilenceRegion } from '../core/adapters';
 import { ClipAttributeSnapshot, EditCommand } from '../core/commandStore';
 import {
   AspectRatioPreset,
+  ClipMaskSettings,
   MediaReference,
   OtioClip,
   OtioTimeline,
   PreviewResolution,
+  SafeZonePreset,
   computeEffectiveClipParams,
   findClipById,
   getTimelineDuration,
@@ -299,7 +301,17 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
     if (!el) return;
     const rect = el.getBoundingClientRect();
     const x = Math.max(0, e.clientX - rect.left);
-    const frame = Math.round((x / zoomPxPerSec) * fps);
+    let frame = Math.round((x / zoomPxPerSec) * fps);
+    if (settings.snapEnabled) {
+      const snapThreshold = Math.max(4, Math.round(fps * 0.2));
+      for (const mk of timeline.metadata['cutcraft.markers']) {
+        const mf = mk.marked_range.start_time.value;
+        if (Math.abs(frame - mf) <= snapThreshold) {
+          frame = mf;
+          break;
+        }
+      }
+    }
     onSeekFrame(Math.max(0, Math.min(totalDuration.value + fps * 2, frame)));
   };
 
@@ -617,24 +629,48 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
                 </button>
               </div>
 
-              {/* Proxy Mode Toggle */}
-              <button
-                type="button"
-                onClick={() =>
-                  onDispatch({
-                    type: 'UPDATE_SETTINGS',
-                    patch: { useProxies: !settings.useProxies },
-                  })
-                }
-                title="Switch between fast Proxy media for editing and Full-Resolution source (Export always uses Full-Res)"
-                className={`px-2 py-0.5 rounded text-[10px] font-semibold border transition-colors whitespace-nowrap ${
-                  settings.useProxies
-                    ? 'bg-amber-500/20 border-amber-400/50 text-amber-200'
-                    : 'bg-[#202430] border-[#2e3445] text-[#9aa3b8] hover:text-white'
-                }`}
-              >
-                {settings.useProxies ? 'Proxy ON' : 'Proxy OFF'}
-              </button>
+              {/* Safe-Zone Guide Selector + Proxy Mode Toggle */}
+              <div className="flex items-center gap-1">
+                <select
+                  aria-label="Safe Zone Overlay"
+                  value={settings.safeZoneOverlay || 'none'}
+                  onChange={(e) =>
+                    onDispatch({
+                      type: 'UPDATE_SETTINGS',
+                      patch: { safeZoneOverlay: e.target.value as SafeZonePreset },
+                    })
+                  }
+                  title="Social & Broadcast Safe-Zone Guides"
+                  className={`px-1.5 py-0.5 rounded text-[10px] font-semibold border transition-colors bg-[#202430] ${
+                    settings.safeZoneOverlay && settings.safeZoneOverlay !== 'none'
+                      ? 'border-cyan-400/60 text-cyan-200'
+                      : 'border-[#2e3445] text-[#9aa3b8]'
+                  }`}
+                >
+                  <option value="none">Safe: Off</option>
+                  <option value="9:16">Safe: 9:16</option>
+                  <option value="4:5">Safe: 4:5</option>
+                  <option value="1:1">Safe: 1:1</option>
+                  <option value="16:9">Safe: 16:9</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onDispatch({
+                      type: 'UPDATE_SETTINGS',
+                      patch: { useProxies: !settings.useProxies },
+                    })
+                  }
+                  title="Switch between fast Proxy media for editing and Full-Resolution source (Export always uses Full-Res)"
+                  className={`px-2 py-0.5 rounded text-[10px] font-semibold border transition-colors whitespace-nowrap ${
+                    settings.useProxies
+                      ? 'bg-amber-500/20 border-amber-400/50 text-amber-200'
+                      : 'bg-[#202430] border-[#2e3445] text-[#9aa3b8] hover:text-white'
+                  }`}
+                >
+                  {settings.useProxies ? 'Proxy ON' : 'Proxy OFF'}
+                </button>
+              </div>
             </div>
           </div>
         </section>
@@ -844,7 +880,265 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
                   ))}
                 </div>
 
-                {/* Bezier Keyframe Curve Graph (matching Reference 2) */}
+                {/* 3-Way Color Wheels: Lift / Gamma / Gain */}
+                <div className="pt-2 border-t border-[#252a36] space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-semibold text-[#cfd5e2]">
+                      3-Way Wheels (Lift / Gamma / Gain)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onDispatch({
+                          type: 'UPDATE_PRO_CLIP',
+                          clipId: activeClip.id,
+                          color: {
+                            lift: [0, 0, 0],
+                            gamma: [1, 1, 1],
+                            gain: [1, 1, 1],
+                          },
+                        })
+                      }
+                      className="text-[9px] text-[#8d96aa] hover:text-white"
+                    >
+                      Reset
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {(
+                      [
+                        {
+                          key: 'lift' as const,
+                          label: 'Lift',
+                          val: activeClipPro.color.lift || [0, 0, 0],
+                          min: -0.35,
+                          max: 0.35,
+                          base: 0,
+                          accent: 'from-sky-950 via-[#151822] to-indigo-950',
+                        },
+                        {
+                          key: 'gamma' as const,
+                          label: 'Gamma',
+                          val: activeClipPro.color.gamma || [1, 1, 1],
+                          min: 0.65,
+                          max: 1.45,
+                          base: 1,
+                          accent: 'from-emerald-950 via-[#151822] to-amber-950',
+                        },
+                        {
+                          key: 'gain' as const,
+                          label: 'Gain',
+                          val: activeClipPro.color.gain || [1, 1, 1],
+                          min: 0.65,
+                          max: 1.5,
+                          base: 1,
+                          accent: 'from-amber-950 via-[#151822] to-rose-950',
+                        },
+                      ] as const
+                    ).map((wheel) => {
+                      const avg = (wheel.val[0] + wheel.val[1] + wheel.val[2]) / 3;
+                      const warmth = wheel.val[0] - wheel.val[2];
+                      return (
+                        <div
+                          key={wheel.key}
+                          className="rounded-md bg-[#11141c] border border-[#262c3a] p-1.5 space-y-1"
+                        >
+                          <div className="flex items-center justify-between text-[9px]">
+                            <span className="font-semibold text-[#c9d1e0]">{wheel.label}</span>
+                            <span className="font-mono-tabular text-[#8e98ad]">
+                              {avg.toFixed(2)}
+                            </span>
+                          </div>
+                          {/* Interactive Color Disc */}
+                          <div
+                            className={`relative mx-auto w-11 h-11 rounded-full bg-gradient-to-br ${wheel.accent} border border-[#343c50]`}
+                          >
+                            <div
+                              style={{
+                                left: `${Math.max(15, Math.min(85, 50 + warmth * 90))}%`,
+                                top: `${Math.max(15, Math.min(85, 50 - (avg - wheel.base) * 80))}%`,
+                              }}
+                              className="absolute -translate-x-1/2 -translate-y-1/2 w-2.5 h-2.5 rounded-full bg-white ring-2 ring-blue-400/70 pointer-events-none"
+                            />
+                          </div>
+                          <input
+                            type="range"
+                            aria-label={`${wheel.label} Master`}
+                            min={wheel.min}
+                            max={wheel.max}
+                            step={0.02}
+                            value={avg}
+                            onChange={(e) => {
+                              const v = parseFloat(e.target.value);
+                              const d = v - avg;
+                              onDispatch({
+                                type: 'UPDATE_PRO_CLIP',
+                                clipId: activeClip.id,
+                                color: {
+                                  [wheel.key]: [
+                                    Number((wheel.val[0] + d).toFixed(3)),
+                                    Number((wheel.val[1] + d).toFixed(3)),
+                                    Number((wheel.val[2] + d).toFixed(3)),
+                                  ],
+                                },
+                              });
+                            }}
+                            className="nle-slider w-full"
+                          />
+                          <input
+                            type="range"
+                            aria-label={`${wheel.label} Warmth Balance`}
+                            min={-0.3}
+                            max={0.3}
+                            step={0.02}
+                            value={warmth}
+                            onChange={(e) => {
+                              const w = parseFloat(e.target.value);
+                              onDispatch({
+                                type: 'UPDATE_PRO_CLIP',
+                                clipId: activeClip.id,
+                                color: {
+                                  [wheel.key]: [
+                                    Number((avg + w * 0.5).toFixed(3)),
+                                    Number(avg.toFixed(3)),
+                                    Number((avg - w * 0.5).toFixed(3)),
+                                  ],
+                                },
+                              });
+                            }}
+                            className="nle-slider w-full"
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Shape / Linear / Radial Masking */}
+                <div className="pt-2 border-t border-[#252a36] space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-semibold text-[#cfd5e2]">Masking</span>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={Boolean(activeClipPro.mask?.enabled)}
+                      aria-label="Toggle Clip Mask"
+                      onClick={() =>
+                        onDispatch({
+                          type: 'UPDATE_CLIP_MASK',
+                          clipId: activeClip.id,
+                          mask: {
+                            enabled: !activeClipPro.mask?.enabled,
+                            shape: activeClipPro.mask?.shape || 'circle',
+                          },
+                        })
+                      }
+                      className={`w-8 h-4 rounded-full p-0.5 transition-colors ${
+                        activeClipPro.mask?.enabled ? 'bg-cyan-600' : 'bg-[#2a303f]'
+                      }`}
+                    >
+                      <div
+                        className={`w-3 h-3 rounded-full bg-white transition-transform ${
+                          activeClipPro.mask?.enabled ? 'translate-x-4' : 'translate-x-0'
+                        }`}
+                      />
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1">
+                    {(
+                      [
+                        { id: 'circle', label: 'Circle' },
+                        { id: 'rectangle', label: 'Rect' },
+                        { id: 'linear', label: 'Linear' },
+                      ] as Array<{ id: ClipMaskSettings['shape']; label: string }>
+                    ).map((s) => (
+                      <button
+                        key={s.id}
+                        type="button"
+                        onClick={() =>
+                          onDispatch({
+                            type: 'UPDATE_CLIP_MASK',
+                            clipId: activeClip.id,
+                            mask: { enabled: true, shape: s.id },
+                          })
+                        }
+                        className={`py-1 rounded text-[10px] font-semibold transition-colors ${
+                          activeClipPro.mask?.enabled && activeClipPro.mask.shape === s.id
+                            ? 'bg-cyan-600 text-white'
+                            : 'bg-[#202533] text-[#9aa3b8] hover:text-white'
+                        }`}
+                      >
+                        {s.label}
+                      </button>
+                    ))}
+                  </div>
+                  {activeClipPro.mask?.enabled && (
+                    <div className="space-y-1 pt-0.5">
+                      <div className="flex items-center gap-2">
+                        <span className="text-[10px] text-[#959eb3] w-14 shrink-0">Size</span>
+                        <input
+                          type="range"
+                          aria-label="Mask Size"
+                          min={0.12}
+                          max={0.95}
+                          step={0.02}
+                          value={activeClipPro.mask.width}
+                          onChange={(e) => {
+                            const r = parseFloat(e.target.value);
+                            onDispatch({
+                              type: 'UPDATE_CLIP_MASK',
+                              clipId: activeClip.id,
+                              mask: { width: r, height: r },
+                            });
+                          }}
+                          className="nle-slider flex-1"
+                        />
+                        <span className="font-mono-tabular text-[10px] w-8 text-right">
+                          {Math.round(activeClipPro.mask.width * 100)}%
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span className="text-[10px] text-[#959eb3] w-14 shrink-0">Feather</span>
+                        <input
+                          type="range"
+                          aria-label="Mask Feather"
+                          min={0}
+                          max={0.4}
+                          step={0.01}
+                          value={activeClipPro.mask.feather}
+                          onChange={(e) =>
+                            onDispatch({
+                              type: 'UPDATE_CLIP_MASK',
+                              clipId: activeClip.id,
+                              mask: { feather: parseFloat(e.target.value) },
+                            })
+                          }
+                          className="nle-slider flex-1"
+                        />
+                        <span className="font-mono-tabular text-[10px] w-8 text-right">
+                          {Math.round(activeClipPro.mask.feather * 100)}%
+                        </span>
+                      </div>
+                      <label className="flex items-center justify-between text-[10px] text-[#a4adc0] pt-0.5">
+                        <span>Invert Mask</span>
+                        <input
+                          type="checkbox"
+                          checked={activeClipPro.mask.invert}
+                          onChange={(e) =>
+                            onDispatch({
+                              type: 'UPDATE_CLIP_MASK',
+                              clipId: activeClip.id,
+                              mask: { invert: e.target.checked },
+                            })
+                          }
+                          className="accent-cyan-500"
+                        />
+                      </label>
+                    </div>
+                  )}
+                </div>
+
+                {/* Bezier Keyframe Curve Graph (matching Reference 2 + Per-Preset Keyframes & Speed Ramp) */}
                 <BezierCurveGraph
                   clip={activeClip}
                   localPlayheadFrame={Math.max(
@@ -875,6 +1169,36 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
                       type: 'REMOVE_KEYFRAME',
                       clipId: activeClip.id,
                       property,
+                      keyframeId,
+                    })
+                  }
+                  onAddPresetKeyframe={(stackItemId, paramKey, frame, value, easing) =>
+                    onDispatch({
+                      type: 'SET_PRESET_KEYFRAME',
+                      clipId: activeClip.id,
+                      itemId: stackItemId,
+                      paramKey,
+                      frame,
+                      value,
+                      easing,
+                    })
+                  }
+                  onUpdatePresetEasing={(stackItemId, paramKey, keyframeId, easing) =>
+                    onDispatch({
+                      type: 'SET_PRESET_KEYFRAME_EASING',
+                      clipId: activeClip.id,
+                      itemId: stackItemId,
+                      paramKey,
+                      keyframeId,
+                      easing,
+                    })
+                  }
+                  onRemovePresetKeyframe={(stackItemId, paramKey, keyframeId) =>
+                    onDispatch({
+                      type: 'REMOVE_PRESET_KEYFRAME',
+                      clipId: activeClip.id,
+                      itemId: stackItemId,
+                      paramKey,
                       keyframeId,
                     })
                   }
@@ -1562,20 +1886,27 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
                     );
                   })}
 
-                  {/* Timeline Markers */}
-                  {timeline.metadata['cutcraft.markers'].map((mk) => (
-                    <button
-                      key={mk.id}
-                      type="button"
-                      title={`Marker: ${mk.name}`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onSeekFrame(mk.marked_range.start_time.value);
-                      }}
-                      style={{ left: `${(mk.marked_range.start_time.value / fps) * zoomPxPerSec}px` }}
-                      className="absolute bottom-0 -translate-x-1/2 w-2.5 h-2.5 rotate-45 bg-cyan-400 border border-black"
-                    />
-                  ))}
+                  {/* Timeline Markers & Detected Beat Markers */}
+                  {timeline.metadata['cutcraft.markers'].map((mk) => {
+                    const isBeat = Boolean(mk.metadata?.isBeat);
+                    return (
+                      <button
+                        key={mk.id}
+                        type="button"
+                        title={`${isBeat ? 'Beat' : 'Marker'}: ${mk.name}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onSeekFrame(mk.marked_range.start_time.value);
+                        }}
+                        style={{ left: `${(mk.marked_range.start_time.value / fps) * zoomPxPerSec}px` }}
+                        className={
+                          isBeat
+                            ? 'absolute bottom-0 -translate-x-1/2 w-2 h-2 rotate-45 bg-cyan-300 border border-cyan-950 shadow-[0_0_6px_rgba(34,211,238,0.85)]'
+                            : 'absolute bottom-0 -translate-x-1/2 w-2.5 h-2.5 rotate-45 bg-amber-400 border border-black'
+                        }
+                      />
+                    );
+                  })}
                 </div>
 
                 {/* Track Rows */}

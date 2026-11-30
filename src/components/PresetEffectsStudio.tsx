@@ -1,16 +1,20 @@
 import React, { useMemo, useState } from 'react';
 import {
+  Activity,
   ArrowDown,
   ArrowUp,
   BookmarkPlus,
   ClipboardCopy,
   ClipboardPaste,
+  Diamond,
   Download,
   Eye,
   EyeOff,
   FileCode2,
+  Gauge,
   Keyboard,
   Layers,
+  Mic,
   Search,
   Sparkles,
   Trash2,
@@ -19,11 +23,14 @@ import {
   X,
 } from 'lucide-react';
 import { ClipAttributeSnapshot, EditCommand } from '../core/commandStore';
+import { detectBeatMarkersFromPcm, detectBeatMarkersFromPeaks } from '../core/beatDetect';
 import { parseCubeLut } from '../core/cubeLut';
 import {
   OtioClip,
   OtioTimeline,
+  findClipById,
   getTimelineTracks,
+  getTrackLayout,
 } from '../core/otioSchema';
 import {
   BUILT_IN_PRESETS,
@@ -38,6 +45,12 @@ import {
   parsePresetBundle,
   serializePresetBundle,
 } from '../core/presetRegistry';
+import {
+  SPEED_RAMP_PRESETS,
+  SpeedRampPresetId,
+  createSpeedRampFromPreset,
+} from '../core/speedRamp';
+import { getImportedAudioBuffer } from '../engine/audioEngine';
 
 interface PresetEffectsStudioProps {
   timeline: OtioTimeline;
@@ -173,6 +186,103 @@ export const PresetEffectsStudio: React.FC<PresetEffectsStudioProps> = ({
     setFeedback({
       kind: 'info',
       text: `Applied "${tr.name}" (${tr.defaultDurationSec}s auto-fit) at the active cut.`,
+    });
+  };
+
+  const handleDetectBeats = () => {
+    const fps = settings.fps;
+    const tracks = getTimelineTracks(timeline);
+    const audioTracks = tracks.filter((t) => t.kind === 'Audio');
+    let targetClip: OtioClip | null = null;
+    let clipStartFrame = 0;
+
+    // Prefer selected audio clip or first clip on A2/A1
+    if (activeClip && activeClip.media_reference.media_kind === 'audio') {
+      const found = findClipById(timeline, activeClip.id);
+      if (found) {
+        targetClip = found.clip;
+        clipStartFrame = found.startFrame;
+      }
+    }
+    if (!targetClip) {
+      for (const t of audioTracks) {
+        const layout = getTrackLayout(t, fps);
+        const first = layout.find((e) => e.item.OTIO_SCHEMA === 'Clip.2');
+        if (first && first.item.OTIO_SCHEMA === 'Clip.2') {
+          targetClip = first.item;
+          clipStartFrame = first.start.value;
+          break;
+        }
+      }
+    }
+
+    if (!targetClip) {
+      setFeedback({ kind: 'error', text: 'Add an audio or music clip to detect beat markers.' });
+      return;
+    }
+
+    const decodedBuf = getImportedAudioBuffer(targetClip.media_reference.id);
+    const result = decodedBuf
+      ? detectBeatMarkersFromPcm(
+          decodedBuf.getChannelData(0),
+          decodedBuf.sampleRate,
+          clipStartFrame,
+          fps
+        )
+      : detectBeatMarkersFromPeaks(
+          targetClip.media_reference.waveformPeaks || [0.3, 0.85, 0.35, 0.9, 0.4, 0.88, 0.32, 0.92],
+          clipStartFrame,
+          targetClip.source_range.duration.value,
+          fps
+        );
+
+    onDispatch({
+      type: 'APPLY_BEAT_MARKERS',
+      markers: result.markers,
+      clearPreviousBeats: true,
+    });
+    setFeedback({
+      kind: 'info',
+      text: `Detected ${result.markers.length} snap-friendly beat markers (~${result.estimatedBpm} BPM) on timeline.`,
+    });
+  };
+
+  const handleApplySpeedRamp = (presetId: Exclude<SpeedRampPresetId, 'custom'> | 'off') => {
+    if (!activeClip) {
+      setFeedback({ kind: 'error', text: 'Select a video clip on the timeline to apply a Speed Ramp.' });
+      return;
+    }
+    if (presetId === 'off') {
+      onDispatch({ type: 'SET_CLIP_SPEED_RAMP', clipId: activeClip.id, speedRamp: null });
+      setFeedback({ kind: 'info', text: `Cleared Speed Ramp on "${activeClip.name.replace(/_/g, ' ')}".` });
+      return;
+    }
+    const ramp = createSpeedRampFromPreset(presetId, true);
+    onDispatch({ type: 'SET_CLIP_SPEED_RAMP', clipId: activeClip.id, speedRamp: ramp });
+    setFeedback({
+      kind: 'info',
+      text: `Applied "${presetId}" Speed Ramp (pitch-preserved) to "${activeClip.name.replace(/_/g, ' ')}".`,
+    });
+  };
+
+  const handleVoiceClean = () => {
+    const voicePreset = BUILT_IN_PRESETS.find((p) => p.id === 'preset-audio-voice-level-denoise');
+    if (!voicePreset) return;
+    const target =
+      activeClip ||
+      (() => {
+        const aTrack = getTimelineTracks(timeline).find((t) => t.kind === 'Audio');
+        const c = aTrack?.children.find((ch) => ch.OTIO_SCHEMA === 'Clip.2');
+        return c && c.OTIO_SCHEMA === 'Clip.2' ? c : null;
+      })();
+    if (!target) {
+      setFeedback({ kind: 'error', text: 'Select a clip to apply Voice Level + De-Noise + Duck.' });
+      return;
+    }
+    onDispatch({ type: 'ADD_PRESET_TO_STACK', clipId: target.id, preset: voicePreset });
+    setFeedback({
+      kind: 'info',
+      text: `Applied One-Click Voice Level + De-Noise + Duck to "${target.name.replace(/_/g, ' ')}".`,
     });
   };
 
@@ -657,9 +767,44 @@ export const PresetEffectsStudio: React.FC<PresetEffectsStudioProps> = ({
                       </div>
                     </div>
 
-                    {/* Intensity 0..100% + Blend Mode */}
-                    <div className="flex items-center gap-2">
-                      <span className="text-[9.5px] text-[#98a3b8] w-11 shrink-0 font-mono-tabular">
+                    {/* Intensity 0..100% + Per-Preset Keyframe Diamond + Blend Mode */}
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        title="Add/update Bezier keyframe for this preset's intensity at playhead"
+                        aria-label={`Keyframe ${item.name} intensity`}
+                        onClick={() => {
+                          if (!activeClip) return;
+                          const found = findClipById(timeline, activeClip.id);
+                          const localF = found
+                            ? Math.max(0, playheadFrame - found.startFrame)
+                            : 0;
+                          onDispatch({
+                            type: 'SET_PRESET_KEYFRAME',
+                            clipId: activeClip.id,
+                            itemId: item.id,
+                            paramKey: 'intensity',
+                            frame: localF,
+                            value: item.intensity,
+                            easing: 'bezier',
+                          });
+                          setFeedback({
+                            kind: 'info',
+                            text: `Keyframed "${item.name}" intensity (${item.intensity}%) at f${localF}. Open Bezier Graph to sculpt curve.`,
+                          });
+                        }}
+                        className={`inline-flex items-center gap-0.5 px-1 py-0.5 rounded text-[9px] font-mono-tabular border transition-colors shrink-0 ${
+                          (item.keyframes?.intensity?.length ?? 0) > 0
+                            ? 'bg-violet-600/30 border-violet-400/60 text-violet-200'
+                            : 'bg-[#121620] border-[#2d3446] text-[#8f99ad] hover:text-violet-300'
+                        }`}
+                      >
+                        <Diamond className="w-2.5 h-2.5" />
+                        {(item.keyframes?.intensity?.length ?? 0) > 0 && (
+                          <span>{item.keyframes!.intensity!.length}</span>
+                        )}
+                      </button>
+                      <span className="text-[9.5px] text-[#98a3b8] w-8 shrink-0 font-mono-tabular">
                         {item.intensity}%
                       </span>
                       <input
@@ -728,6 +873,65 @@ export const PresetEffectsStudio: React.FC<PresetEffectsStudioProps> = ({
             </div>
           </div>
         )}
+      </div>
+
+      {/* CREATOR WORKFLOWS: SPEED RAMP + BEAT DETECTION + VOICE CLEANUP */}
+      <div className="rounded-lg bg-[#151822] border border-[#283042] p-2.5 space-y-2">
+        <div className="flex items-center justify-between gap-1.5">
+          <span className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-[#dbe2f0]">
+            <Gauge className="w-3.5 h-3.5 text-cyan-400" />
+            Speed Ramp &amp; Rhythm
+          </span>
+          {activeClip?.metadata['cutcraft.pro'].speedRamp?.enabled && (
+            <button
+              type="button"
+              onClick={() => handleApplySpeedRamp('off')}
+              className="text-[9.5px] text-rose-300 hover:text-rose-200 underline"
+            >
+              Reset Ramp
+            </button>
+          )}
+        </div>
+        <div className="flex flex-wrap gap-1">
+          {SPEED_RAMP_PRESETS.map((sr) => {
+            const isCurrent =
+              activeClip?.metadata['cutcraft.pro'].speedRamp?.enabled &&
+              activeClip.metadata['cutcraft.pro'].speedRamp.presetId === sr.id;
+            return (
+              <button
+                key={sr.id}
+                type="button"
+                title={sr.shortDesc}
+                onClick={() => handleApplySpeedRamp(sr.id)}
+                className={`px-2 py-1 rounded text-[9.5px] font-medium transition-colors ${
+                  isCurrent
+                    ? 'bg-cyan-600 text-white'
+                    : 'bg-[#202534] text-[#b8c2d6] hover:bg-[#2a3145] hover:text-white'
+                }`}
+              >
+                {sr.name}
+              </button>
+            );
+          })}
+        </div>
+        <div className="grid grid-cols-2 gap-1.5 pt-1 border-t border-[#242a3a]">
+          <button
+            type="button"
+            onClick={handleDetectBeats}
+            className="rounded bg-[#1e2636] hover:bg-[#273247] border border-cyan-500/35 px-2 py-1.5 flex items-center justify-center gap-1.5 text-[10px] font-medium text-cyan-200 transition-colors"
+          >
+            <Activity className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+            <span>Detect Beats</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleVoiceClean}
+            className="rounded bg-[#1a2925] hover:bg-[#213630] border border-emerald-500/35 px-2 py-1.5 flex items-center justify-center gap-1.5 text-[10px] font-medium text-emerald-200 transition-colors"
+          >
+            <Mic className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+            <span>Voice Clean</span>
+          </button>
+        </div>
       </div>
 
       {/* EXTERNAL OPEN FORMATS (.cube 3D LUT + JSON Preset Bundles) & KEYBOARD SHORTCUTS */}

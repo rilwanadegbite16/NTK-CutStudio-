@@ -1,9 +1,13 @@
 /**
  * Dedicated WebCodecs Media Worker (`VideoDecoder`, `AudioDecoder`, `VideoEncoder`, `AudioEncoder`)
- * with explicit `isConfigSupported()` capability checks, bounded encode/decode queues with backpressure,
- * strict `.close()` lifecycle cleanup on every `VideoFrame` and `AudioData`, and lightweight
- * WebM (EBML) + ISO BMFF (MP4) muxing and recursive MP4 container demuxing.
+ * powered by standards-compliant `mp4-muxer` (ISO BMFF fastStart MP4) and `webm-muxer` (Matroska/WebM),
+ * explicit `isConfigSupported()` capability checks, bounded encode/decode queues with backpressure,
+ * strict `.close()` lifecycle cleanup on every `VideoFrame` and `AudioData`, and ISO BMFF sample-table
+ * (`avcC`/`stts`/`stsz`/`stco`/`stsc`/`stss`) MP4 demuxing directly into `VideoDecoder`.
  */
+
+import { Muxer as Mp4Muxer, ArrayBufferTarget as Mp4Target } from 'mp4-muxer';
+import { Muxer as WebMMuxer, ArrayBufferTarget as WebMTarget } from 'webm-muxer';
 
 const MAX_ENCODE_QUEUE = 6;
 const MAX_DECODE_QUEUE = 4;
@@ -46,6 +50,7 @@ interface DecodeVideoInitMsg {
   codec: string;
   codedWidth?: number;
   codedHeight?: number;
+  description?: ArrayBuffer;
 }
 
 interface DecodeVideoChunkMsg {
@@ -76,6 +81,12 @@ interface ProbeMp4Msg {
   buffer: ArrayBuffer;
 }
 
+interface DemuxMp4ToDecoderMsg {
+  type: 'DEMUX_MP4_TO_DECODER';
+  buffer: ArrayBuffer;
+  maxFrames?: number;
+}
+
 interface DisposeCodecsMsg {
   type: 'DISPOSE';
 }
@@ -90,288 +101,11 @@ type WorkerInbound =
   | DecodeAudioInitMsg
   | DecodeAudioChunkMsg
   | ProbeMp4Msg
+  | DemuxMp4ToDecoderMsg
   | DisposeCodecsMsg;
 
 // ============================================================================
-// Lightweight EBML / WebM Muxer (Zero external dependencies, memory safe)
-// ============================================================================
-
-class MinimalWebMMuxer {
-  private chunks: Uint8Array[] = [];
-  private totalBytes = 0;
-
-  constructor(private width: number, private height: number, private codecId: string) {
-    this.writeHeader();
-  }
-
-  private push(bytes: Uint8Array): void {
-    this.chunks.push(bytes);
-    this.totalBytes += bytes.byteLength;
-  }
-
-  private encodeVint(val: number): Uint8Array {
-    if (val < 0x7f) return new Uint8Array([0x80 | val]);
-    if (val < 0x3fff) return new Uint8Array([0x40 | (val >> 8), val & 0xff]);
-    if (val < 0x1fffff) {
-      return new Uint8Array([0x20 | (val >> 16), (val >> 8) & 0xff, val & 0xff]);
-    }
-    return new Uint8Array([
-      0x10 | ((val >> 24) & 0x0f),
-      (val >> 16) & 0xff,
-      (val >> 8) & 0xff,
-      val & 0xff,
-    ]);
-  }
-
-  private ebmlElement(idBytes: number[], payload: Uint8Array): Uint8Array {
-    const size = this.encodeVint(payload.byteLength);
-    const out = new Uint8Array(idBytes.length + size.length + payload.byteLength);
-    out.set(idBytes, 0);
-    out.set(size, idBytes.length);
-    out.set(payload, idBytes.length + size.length);
-    return out;
-  }
-
-  private uintBytes(val: number, len: number): Uint8Array {
-    const out = new Uint8Array(len);
-    for (let i = len - 1; i >= 0; i--) {
-      out[i] = val & 0xff;
-      val = Math.floor(val / 256);
-    }
-    return out;
-  }
-
-  private concat(parts: Uint8Array[]): Uint8Array {
-    const len = parts.reduce((acc, p) => acc + p.byteLength, 0);
-    const out = new Uint8Array(len);
-    let offset = 0;
-    for (const p of parts) {
-      out.set(p, offset);
-      offset += p.byteLength;
-    }
-    return out;
-  }
-
-  private writeHeader(): void {
-    const enc = new TextEncoder();
-    const ebmlBody = this.concat([
-      this.ebmlElement([0x42, 0x86], new Uint8Array([1])), // EBMLVersion
-      this.ebmlElement([0x42, 0xf7], new Uint8Array([1])), // EBMLReadVersion
-      this.ebmlElement([0x42, 0xf2], new Uint8Array([4])), // EBMLMaxIDLength
-      this.ebmlElement([0x42, 0xf3], new Uint8Array([8])), // EBMLMaxSizeLength
-      this.ebmlElement([0x42, 0x82], enc.encode('webm')), // DocType
-      this.ebmlElement([0x42, 0x87], new Uint8Array([2])), // DocTypeVersion
-      this.ebmlElement([0x42, 0x85], new Uint8Array([2])), // DocTypeReadVersion
-    ]);
-    this.push(this.ebmlElement([0x1a, 0x45, 0xdf, 0xa3], ebmlBody));
-
-    // Segment header with unknown size
-    this.push(new Uint8Array([0x18, 0x53, 0x80, 0x67, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]));
-
-    // Info: TimecodeScale = 1,000,000 ns (1ms)
-    const infoBody = this.concat([
-      this.ebmlElement([0x2a, 0xd7, 0xb1], this.uintBytes(1_000_000, 3)),
-      this.ebmlElement([0x4d, 0x80], enc.encode('CutCraft WebCodecs Muxer')),
-      this.ebmlElement([0x57, 0x41], enc.encode('CutCraft Studio')),
-    ]);
-    this.push(this.ebmlElement([0x15, 0x49, 0xa9, 0x66], infoBody));
-
-    // Video Track Entry (Track 1) + Audio Track Entry (Track 2 - Opus)
-    const videoSettings = this.concat([
-      this.ebmlElement([0xb0], this.uintBytes(this.width, 2)),
-      this.ebmlElement([0xba], this.uintBytes(this.height, 2)),
-    ]);
-    const videoTrackEntry = this.concat([
-      this.ebmlElement([0xd7], new Uint8Array([1])),
-      this.ebmlElement([0x73, 0xc5], new Uint8Array([1])),
-      this.ebmlElement([0x83], new Uint8Array([1])), // Video
-      this.ebmlElement([0x86], enc.encode(this.codecId)),
-      this.ebmlElement([0xe0], videoSettings),
-    ]);
-    // Audio Track Entry (Track 2 - Opus 48kHz Stereo)
-    const audioSettings = this.concat([
-      this.ebmlElement([0x9f], new Uint8Array([2])), // Channels: 2
-      this.ebmlElement([0x62, 0x64], new Uint8Array([16])), // BitDepth: 16
-    ]);
-    const audioTrackEntry = this.concat([
-      this.ebmlElement([0xd7], new Uint8Array([2])),
-      this.ebmlElement([0x73, 0xc5], new Uint8Array([2])),
-      this.ebmlElement([0x83], new Uint8Array([2])), // Audio
-      this.ebmlElement([0x86], enc.encode('A_OPUS')),
-      this.ebmlElement([0xe1], audioSettings),
-    ]);
-    const tracks = this.concat([
-      this.ebmlElement([0xae], videoTrackEntry),
-      this.ebmlElement([0xae], audioTrackEntry),
-    ]);
-    this.push(this.ebmlElement([0x16, 0x54, 0xae, 0x6b], tracks));
-  }
-
-  addVideoChunk(data: Uint8Array, timestampMs: number, isKeyFrame: boolean): void {
-    const timecodeEl = this.ebmlElement([0xe7], this.uintBytes(Math.max(0, Math.round(timestampMs)), 4));
-    const blockPayload = new Uint8Array(4 + data.byteLength);
-    blockPayload[0] = 0x81; // track 1
-    blockPayload[1] = 0x00;
-    blockPayload[2] = 0x00;
-    blockPayload[3] = isKeyFrame ? 0x80 : 0x00;
-    blockPayload.set(data, 4);
-    const blockEl = this.ebmlElement([0xa3], blockPayload);
-    const cluster = this.ebmlElement([0x1f, 0x43, 0xb6, 0x75], this.concat([timecodeEl, blockEl]));
-    this.push(cluster);
-  }
-
-  addAudioChunk(data: Uint8Array, timestampMs: number): void {
-    const timecodeEl = this.ebmlElement([0xe7], this.uintBytes(Math.max(0, Math.round(timestampMs)), 4));
-    const blockPayload = new Uint8Array(4 + data.byteLength);
-    blockPayload[0] = 0x82; // track 2
-    blockPayload[1] = 0x00;
-    blockPayload[2] = 0x00;
-    blockPayload[3] = 0x80;
-    blockPayload.set(data, 4);
-    const blockEl = this.ebmlElement([0xa3], blockPayload);
-    const cluster = this.ebmlElement([0x1f, 0x43, 0xb6, 0x75], this.concat([timecodeEl, blockEl]));
-    this.push(cluster);
-  }
-
-  finalize(): ArrayBuffer {
-    const out = this.concat(this.chunks);
-    const ab = new ArrayBuffer(out.byteLength);
-    new Uint8Array(ab).set(out);
-    return ab;
-  }
-
-  getByteLength(): number {
-    return this.totalBytes;
-  }
-}
-
-// ============================================================================
-// Lightweight ISO BMFF (MP4) Muxer (`ftyp`, `mdat`, `moov`/`mvhd`/`trak`)
-// ============================================================================
-
-class MinimalMp4Muxer {
-  private videoSamples: Array<{ data: Uint8Array; durationTicks: number; isKeyFrame: boolean }> = [];
-  private audioSamples: Array<{ data: Uint8Array; durationTicks: number }> = [];
-  private totalMediaBytes = 0;
-  private timescale = 90000;
-
-  constructor(private width: number, private height: number, private fps: number) {}
-
-  addVideoChunk(data: Uint8Array, _timestampMs: number, isKeyFrame: boolean): void {
-    const durationTicks = Math.max(1, Math.round(this.timescale / Math.max(1, this.fps)));
-    this.videoSamples.push({ data, durationTicks, isKeyFrame });
-    this.totalMediaBytes += data.byteLength;
-  }
-
-  addAudioChunk(data: Uint8Array, _timestampMs: number): void {
-    this.audioSamples.push({ data, durationTicks: 1800 }); // 20ms frame at 90kHz timescale
-    this.totalMediaBytes += data.byteLength;
-  }
-
-  getByteLength(): number {
-    return this.totalMediaBytes + 512 + this.audioSamples.length * 8;
-  }
-
-  private box(type: string, payload: Uint8Array): Uint8Array {
-    const out = new Uint8Array(8 + payload.byteLength);
-    const dv = new DataView(out.buffer);
-    dv.setUint32(0, out.byteLength, false);
-    for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
-    out.set(payload, 8);
-    return out;
-  }
-
-  private concat(parts: Uint8Array[]): Uint8Array {
-    const total = parts.reduce((acc, p) => acc + p.byteLength, 0);
-    const out = new Uint8Array(total);
-    let offset = 0;
-    for (const p of parts) {
-      out.set(p, offset);
-      offset += p.byteLength;
-    }
-    return out;
-  }
-
-  finalize(): ArrayBuffer {
-    // 1. ftyp box (isom / mp42)
-    const ftypPayload = new Uint8Array(16);
-    ftypPayload.set([0x69, 0x73, 0x6f, 0x6d], 0); // isom
-    new DataView(ftypPayload.buffer).setUint32(4, 512, false);
-    ftypPayload.set([0x69, 0x73, 0x6f, 0x6d, 0x6d, 0x70, 0x34, 0x31], 8);
-    const ftyp = this.box('ftyp', ftypPayload);
-
-    // 2. mdat box containing concatenated encoded access units
-    const mdatPayload = this.concat(this.videoSamples.map((s) => s.data));
-    const mdat = this.box('mdat', mdatPayload);
-    const mdatDataOffset = ftyp.byteLength + 8;
-
-    // 3. moov -> mvhd + trak (tkhd + mdia/mdhd/hdlr/minf/stbl)
-    const totalDurationTicks = this.videoSamples.reduce((acc, s) => acc + s.durationTicks, 0);
-    const mvhdPayload = new Uint8Array(100);
-    const mvhdView = new DataView(mvhdPayload.buffer);
-    mvhdView.setUint32(12, this.timescale, false);
-    mvhdView.setUint32(16, totalDurationTicks, false);
-    mvhdView.setUint32(20, 0x00010000, false); // rate 1.0
-    mvhdView.setUint16(24, 0x0100, false); // volume 1.0
-    mvhdView.setUint32(36, 0x00010000, false); // unity matrix
-    mvhdView.setUint32(52, 0x00010000, false);
-    mvhdView.setUint32(68, 0x40000000, false);
-    mvhdView.setUint32(96, 2, false); // next_track_ID
-    const mvhd = this.box('mvhd', mvhdPayload);
-
-    const tkhdPayload = new Uint8Array(84);
-    const tkhdView = new DataView(tkhdPayload.buffer);
-    tkhdView.setUint32(0, 0x00000003, false); // enabled + in_movie
-    tkhdView.setUint32(12, 1, false); // track_ID
-    tkhdView.setUint32(20, totalDurationTicks, false);
-    tkhdView.setUint32(40, 0x00010000, false);
-    tkhdView.setUint32(56, 0x00010000, false);
-    tkhdView.setUint32(72, 0x40000000, false);
-    tkhdView.setUint32(76, this.width << 16, false);
-    tkhdView.setUint32(80, this.height << 16, false);
-    const tkhd = this.box('tkhd', tkhdPayload);
-
-    const mdhdPayload = new Uint8Array(24);
-    const mdhdView = new DataView(mdhdPayload.buffer);
-    mdhdView.setUint32(12, this.timescale, false);
-    mdhdView.setUint32(16, totalDurationTicks, false);
-    const mdhd = this.box('mdhd', mdhdPayload);
-
-    const hdlrPayload = new Uint8Array(25);
-    hdlrPayload.set([0x76, 0x69, 0x64, 0x65], 8); // 'vide'
-    const hdlr = this.box('hdlr', hdlrPayload);
-
-    // Sample size table (stsz)
-    const stszPayload = new Uint8Array(12 + this.videoSamples.length * 4);
-    const stszView = new DataView(stszPayload.buffer);
-    stszView.setUint32(8, this.videoSamples.length, false);
-    for (let i = 0; i < this.videoSamples.length; i++) {
-      stszView.setUint32(12 + i * 4, this.videoSamples[i].data.byteLength, false);
-    }
-    const stsz = this.box('stsz', stszPayload);
-
-    // Chunk offset table (stco)
-    const stcoPayload = new Uint8Array(12);
-    const stcoView = new DataView(stcoPayload.buffer);
-    stcoView.setUint32(4, 1, false);
-    stcoView.setUint32(8, mdatDataOffset, false);
-    const stco = this.box('stco', stcoPayload);
-
-    const stbl = this.box('stbl', this.concat([stsz, stco]));
-    const minf = this.box('minf', stbl);
-    const mdia = this.box('mdia', this.concat([mdhd, hdlr, minf]));
-    const trak = this.box('trak', this.concat([tkhd, mdia]));
-    const moov = this.box('moov', this.concat([mvhd, trak]));
-
-    const combined = this.concat([ftyp, mdat, moov]);
-    const ab = new ArrayBuffer(combined.byteLength);
-    new Uint8Array(ab).set(combined);
-    return ab;
-  }
-}
-
-// ============================================================================
-// Recursive ISO BMFF (MP4) Container Demuxer / Inspector
+// Standards-Compliant ISO BMFF (MP4) Box & Sample-Table Demuxer for VideoDecoder
 // ============================================================================
 
 interface Mp4BoxNode {
@@ -379,6 +113,14 @@ interface Mp4BoxNode {
   offset: number;
   size: number;
   children?: Mp4BoxNode[];
+}
+
+interface DemuxedMp4Sample {
+  offset: number;
+  size: number;
+  timestampUs: number;
+  durationUs: number;
+  isKeyFrame: boolean;
 }
 
 const CONTAINER_BOXES = new Set(['moov', 'trak', 'mdia', 'minf', 'stbl', 'edts']);
@@ -391,7 +133,7 @@ function parseMp4BoxTree(
 ): Mp4BoxNode[] {
   const boxes: Mp4BoxNode[] = [];
   let offset = startOffset;
-  while (offset + 8 <= endOffset && boxes.length < 48) {
+  while (offset + 8 <= endOffset && boxes.length < 64) {
     let size = view.getUint32(offset, false);
     const type = String.fromCharCode(
       view.getUint8(offset + 4),
@@ -403,13 +145,17 @@ function parseMp4BoxTree(
     if (size < 8 || offset + size > endOffset) break;
 
     const node: Mp4BoxNode = { type, offset, size };
-    if (CONTAINER_BOXES.has(type) && depth < 5) {
+    if (CONTAINER_BOXES.has(type) && depth < 6) {
       node.children = parseMp4BoxTree(view, offset + 8, offset + size, depth + 1);
     }
     boxes.push(node);
     offset += size;
   }
   return boxes;
+}
+
+function findChildBox(parent: Mp4BoxNode | undefined, type: string): Mp4BoxNode | undefined {
+  return parent?.children?.find((c) => c.type === type);
 }
 
 function demuxMp4Metadata(buffer: ArrayBuffer): {
@@ -427,7 +173,7 @@ function demuxMp4Metadata(buffer: ArrayBuffer): {
   const moov = boxes.find((b) => b.type === 'moov');
   if (moov?.children) {
     trackCount = moov.children.filter((c) => c.type === 'trak').length;
-    const mvhd = moov.children.find((c) => c.type === 'mvhd');
+    const mvhd = findChildBox(moov, 'mvhd');
     if (mvhd && mvhd.size >= 28) {
       const version = view.getUint8(mvhd.offset + 8);
       if (version === 0) {
@@ -440,17 +186,198 @@ function demuxMp4Metadata(buffer: ArrayBuffer): {
   return { boxes, timescale, durationSec, trackCount };
 }
 
+/**
+ * Extract frame-accurate H.264/AVC sample table (`avcC`, `stts`, `stsz`, `stco`/`co64`,
+ * `stsc`, `stss`) from an ISO BMFF MP4 buffer so `VideoDecoder` can scrub accurately.
+ */
+function demuxMp4VideoTrack(buffer: ArrayBuffer): {
+  codec: string;
+  description: Uint8Array | null;
+  samples: DemuxedMp4Sample[];
+  timescale: number;
+} | null {
+  const view = new DataView(buffer);
+  const bytes = new Uint8Array(buffer);
+  const boxes = parseMp4BoxTree(view, 0, buffer.byteLength);
+  const moov = boxes.find((b) => b.type === 'moov');
+  if (!moov?.children) return null;
+
+  for (const trak of moov.children.filter((c) => c.type === 'trak')) {
+    const mdia = findChildBox(trak, 'mdia');
+    const hdlr = findChildBox(mdia, 'hdlr');
+    if (!hdlr || hdlr.offset + 20 > buffer.byteLength) continue;
+    const handlerType = String.fromCharCode(
+      bytes[hdlr.offset + 16],
+      bytes[hdlr.offset + 17],
+      bytes[hdlr.offset + 18],
+      bytes[hdlr.offset + 19]
+    );
+    if (handlerType !== 'vide') continue;
+
+    let timescale = 90000;
+    const mdhd = findChildBox(mdia, 'mdhd');
+    if (mdhd && mdhd.size >= 24) {
+      const ver = view.getUint8(mdhd.offset + 8);
+      timescale = ver === 1 ? view.getUint32(mdhd.offset + 28, false) : view.getUint32(mdhd.offset + 20, false);
+      if (timescale <= 0) timescale = 90000;
+    }
+
+    const minf = findChildBox(mdia, 'minf');
+    const stbl = findChildBox(minf, 'stbl');
+    if (!stbl) continue;
+
+    // 1. Parse stsd -> avc1 -> avcC description
+    let codec = 'avc1.42001f';
+    let description: Uint8Array | null = null;
+    const stsd = findChildBox(stbl, 'stsd');
+    if (stsd && stsd.size > 24) {
+      // Search for 'avcC' sub-box inside stsd payload
+      const end = stsd.offset + stsd.size;
+      for (let pos = stsd.offset + 16; pos + 8 < end; pos++) {
+        if (
+          bytes[pos + 4] === 0x61 &&
+          bytes[pos + 5] === 0x76 &&
+          bytes[pos + 6] === 0x63 &&
+          bytes[pos + 7] === 0x43
+        ) {
+          const avccSize = view.getUint32(pos, false);
+          if (avccSize >= 15 && pos + avccSize <= end) {
+            description = bytes.slice(pos + 8, pos + avccSize);
+            if (description.length >= 4) {
+              const hex = (v: number) => v.toString(16).padStart(2, '0');
+              codec = `avc1.${hex(description[1])}${hex(description[2])}${hex(description[3])}`;
+            }
+          }
+          break;
+        }
+      }
+    }
+
+    // 2. Sample sizes (stsz)
+    const stsz = findChildBox(stbl, 'stsz');
+    if (!stsz || stsz.size < 20) continue;
+    const uniformSize = view.getUint32(stsz.offset + 12, false);
+    const sampleCount = view.getUint32(stsz.offset + 16, false);
+    if (sampleCount === 0) continue;
+    const sampleSizes: number[] = new Array(sampleCount);
+    for (let i = 0; i < sampleCount; i++) {
+      sampleSizes[i] =
+        uniformSize > 0 ? uniformSize : view.getUint32(stsz.offset + 20 + i * 4, false);
+    }
+
+    // 3. Chunk offsets (stco or co64)
+    const chunkOffsets: number[] = [];
+    const stco = findChildBox(stbl, 'stco');
+    const co64 = findChildBox(stbl, 'co64');
+    if (stco && stco.size >= 16) {
+      const count = view.getUint32(stco.offset + 12, false);
+      for (let i = 0; i < count; i++) {
+        chunkOffsets.push(view.getUint32(stco.offset + 16 + i * 4, false));
+      }
+    } else if (co64 && co64.size >= 16) {
+      const count = view.getUint32(co64.offset + 12, false);
+      for (let i = 0; i < count; i++) {
+        const hi = view.getUint32(co64.offset + 16 + i * 8, false);
+        const lo = view.getUint32(co64.offset + 20 + i * 8, false);
+        chunkOffsets.push(hi * 4294967296 + lo);
+      }
+    }
+    if (chunkOffsets.length === 0) continue;
+
+    // 4. Sample-to-chunk (stsc)
+    const stscEntries: Array<{ firstChunk: number; samplesPerChunk: number }> = [];
+    const stsc = findChildBox(stbl, 'stsc');
+    if (stsc && stsc.size >= 16) {
+      const count = view.getUint32(stsc.offset + 12, false);
+      for (let i = 0; i < count; i++) {
+        stscEntries.push({
+          firstChunk: view.getUint32(stsc.offset + 16 + i * 12, false),
+          samplesPerChunk: view.getUint32(stsc.offset + 20 + i * 12, false),
+        });
+      }
+    }
+
+    // 5. Decoding time-to-sample (stts)
+    const sampleDurations: number[] = [];
+    const stts = findChildBox(stbl, 'stts');
+    if (stts && stts.size >= 16) {
+      const count = view.getUint32(stts.offset + 12, false);
+      for (let i = 0; i < count; i++) {
+        const sCount = view.getUint32(stts.offset + 16 + i * 8, false);
+        const sDelta = view.getUint32(stts.offset + 20 + i * 8, false);
+        for (let k = 0; k < sCount && sampleDurations.length < sampleCount; k++) {
+          sampleDurations.push(sDelta);
+        }
+      }
+    }
+
+    // 6. Sync/keyframe table (stss)
+    const keyFrames = new Set<number>();
+    const stss = findChildBox(stbl, 'stss');
+    if (stss && stss.size >= 16) {
+      const count = view.getUint32(stss.offset + 12, false);
+      for (let i = 0; i < count; i++) {
+        keyFrames.add(view.getUint32(stss.offset + 16 + i * 4, false) - 1);
+      }
+    } else {
+      for (let i = 0; i < sampleCount; i++) keyFrames.add(i);
+    }
+
+    // Expand chunks into exact byte-offset samples
+    const samples: DemuxedMp4Sample[] = [];
+    let sIdx = 0;
+    let dtsTicks = 0;
+    for (let cIdx = 0; cIdx < chunkOffsets.length && sIdx < sampleCount; cIdx++) {
+      const chunkNum1 = cIdx + 1;
+      let spc = 1;
+      for (let e = stscEntries.length - 1; e >= 0; e--) {
+        if (chunkNum1 >= stscEntries[e].firstChunk) {
+          spc = stscEntries[e].samplesPerChunk;
+          break;
+        }
+      }
+      let curOffset = chunkOffsets[cIdx];
+      for (let j = 0; j < spc && sIdx < sampleCount; j++) {
+        const sz = sampleSizes[sIdx];
+        const durTicks = sampleDurations[sIdx] || Math.round(timescale / 30);
+        if (curOffset + sz <= buffer.byteLength) {
+          samples.push({
+            offset: curOffset,
+            size: sz,
+            timestampUs: Math.round((dtsTicks / timescale) * 1_000_000),
+            durationUs: Math.round((durTicks / timescale) * 1_000_000),
+            isKeyFrame: keyFrames.has(sIdx),
+          });
+        }
+        curOffset += sz;
+        dtsTicks += durTicks;
+        sIdx++;
+      }
+    }
+
+    return { codec, description, samples, timescale };
+  }
+  return null;
+}
+
 // ============================================================================
-// Worker Message Loop: Full WebCodecs Encode & Decode with Strict `.close()`
+// Worker Message Loop: Standards-Compliant WebCodecs Encode/Decode + Muxing
 // ============================================================================
 
 let videoEncoder: VideoEncoder | null = null;
 let audioEncoder: AudioEncoder | null = null;
 let videoDecoder: VideoDecoder | null = null;
 let audioDecoder: AudioDecoder | null = null;
-let muxer: MinimalWebMMuxer | MinimalMp4Muxer | null = null;
+
+let mp4Muxer: Mp4Muxer<Mp4Target> | null = null;
+let mp4Target: Mp4Target | null = null;
+let webmMuxer: WebMMuxer<WebMTarget> | null = null;
+let webmTarget: WebMTarget | null = null;
+
 let activeContainer: 'webm' | 'mp4' = 'webm';
+let activeAudioCodecLabel = 'none';
 let encodedChunksCount = 0;
+let approxEncodedBytes = 0;
 
 async function waitForEncodeBackpressure(): Promise<void> {
   while (
@@ -487,7 +414,10 @@ function disposeAllCodecs(): void {
   audioEncoder = null;
   videoDecoder = null;
   audioDecoder = null;
-  muxer = null;
+  mp4Muxer = null;
+  mp4Target = null;
+  webmMuxer = null;
+  webmTarget = null;
 }
 
 self.onmessage = async (event: MessageEvent<WorkerInbound>) => {
@@ -512,7 +442,67 @@ self.onmessage = async (event: MessageEvent<WorkerInbound>) => {
       return;
     }
 
-    // ---- WebCodecs VideoDecoder (with isConfigSupported + backpressure + VideoFrame.close) ----
+    // ---- Frame-Accurate ISO BMFF MP4 Demux -> WebCodecs VideoDecoder ----
+    if (msg.type === 'DEMUX_MP4_TO_DECODER') {
+      if (typeof VideoDecoder === 'undefined') {
+        self.postMessage({ type: 'DECODE_UNSUPPORTED', kind: 'video', reason: 'VideoDecoder unavailable' });
+        return;
+      }
+      const track = demuxMp4VideoTrack(msg.buffer);
+      if (!track || track.samples.length === 0) {
+        self.postMessage({ type: 'DECODE_UNSUPPORTED', kind: 'video', reason: 'No decodable AVC/MP4 video track found' });
+        return;
+      }
+      const config: VideoDecoderConfig = {
+        codec: track.codec,
+        ...(track.description ? { description: track.description } : {}),
+      };
+      const support = await VideoDecoder.isConfigSupported(config);
+      if (!support.supported) {
+        self.postMessage({ type: 'DECODE_UNSUPPORTED', kind: 'video', reason: `Unsupported MP4 codec ${track.codec}` });
+        return;
+      }
+      if (videoDecoder && videoDecoder.state !== 'closed') videoDecoder.close();
+      videoDecoder = new VideoDecoder({
+        output: async (frame: VideoFrame) => {
+          try {
+            const bitmap = await createImageBitmap(frame);
+            const timestampUs = frame.timestamp;
+            const width = frame.displayWidth;
+            const height = frame.displayHeight;
+            (self as unknown as Worker).postMessage(
+              { type: 'DECODED_VIDEO_FRAME', bitmap, timestampUs, width, height },
+              [bitmap]
+            );
+          } finally {
+            frame.close();
+          }
+        },
+        error: (err) => {
+          self.postMessage({ type: 'DECODE_ERROR', kind: 'video', error: String(err) });
+        },
+      });
+      videoDecoder.configure(config);
+      const limit = Math.min(track.samples.length, msg.maxFrames ?? 30);
+      for (let i = 0; i < limit; i++) {
+        const s = track.samples[i];
+        await waitForDecodeBackpressure();
+        const slice = msg.buffer.slice(s.offset, s.offset + s.size);
+        videoDecoder.decode(
+          new EncodedVideoChunk({
+            type: s.isKeyFrame ? 'key' : 'delta',
+            timestamp: s.timestampUs,
+            duration: s.durationUs,
+            data: slice,
+          })
+        );
+      }
+      await videoDecoder.flush();
+      self.postMessage({ type: 'DEMUX_MP4_DONE', decodedSamples: limit, codec: track.codec });
+      return;
+    }
+
+    // ---- WebCodecs VideoDecoder ----
     if (msg.type === 'DECODE_VIDEO_INIT') {
       if (typeof VideoDecoder === 'undefined') {
         self.postMessage({ type: 'DECODE_UNSUPPORTED', kind: 'video', reason: 'VideoDecoder unavailable' });
@@ -522,6 +512,7 @@ self.onmessage = async (event: MessageEvent<WorkerInbound>) => {
         codec: msg.codec,
         ...(msg.codedWidth ? { codedWidth: msg.codedWidth } : {}),
         ...(msg.codedHeight ? { codedHeight: msg.codedHeight } : {}),
+        ...(msg.description ? { description: msg.description } : {}),
       };
       const support = await VideoDecoder.isConfigSupported(config);
       if (!support.supported) {
@@ -541,7 +532,6 @@ self.onmessage = async (event: MessageEvent<WorkerInbound>) => {
               [bitmap]
             );
           } finally {
-            // Strict VRAM/handle cleanup
             frame.close();
           }
         },
@@ -567,7 +557,7 @@ self.onmessage = async (event: MessageEvent<WorkerInbound>) => {
       return;
     }
 
-    // ---- WebCodecs AudioDecoder (with isConfigSupported + backpressure + AudioData.close) ----
+    // ---- WebCodecs AudioDecoder ----
     if (msg.type === 'DECODE_AUDIO_INIT') {
       if (typeof AudioDecoder === 'undefined') {
         self.postMessage({ type: 'DECODE_UNSUPPORTED', kind: 'audio', reason: 'AudioDecoder unavailable' });
@@ -603,7 +593,6 @@ self.onmessage = async (event: MessageEvent<WorkerInbound>) => {
               [ab]
             );
           } finally {
-            // Strict AudioData resource release
             audioData.close();
           }
         },
@@ -629,7 +618,7 @@ self.onmessage = async (event: MessageEvent<WorkerInbound>) => {
       return;
     }
 
-    // ---- WebCodecs VideoEncoder + optional AudioEncoder ----
+    // ---- WebCodecs VideoEncoder + AudioEncoder -> `mp4-muxer` / `webm-muxer` ----
     if (msg.type === 'ENCODE_INIT') {
       if (typeof VideoEncoder === 'undefined') {
         self.postMessage({ type: 'ENCODE_UNSUPPORTED', reason: 'WebCodecs VideoEncoder unavailable' });
@@ -639,8 +628,8 @@ self.onmessage = async (event: MessageEvent<WorkerInbound>) => {
       activeContainer = msg.container;
       const desiredCodecs: Array<'avc1.42001f' | 'vp09.00.10.08' | 'vp8'> =
         msg.container === 'mp4'
-          ? ['avc1.42001f', 'vp8']
-          : [msg.codec === 'avc1.42001f' ? 'vp8' : msg.codec, 'vp8'];
+          ? ['avc1.42001f', 'vp09.00.10.08', 'vp8']
+          : [msg.codec === 'avc1.42001f' ? 'vp09.00.10.08' : msg.codec, 'vp8'];
 
       let selectedCodec: 'avc1.42001f' | 'vp09.00.10.08' | 'vp8' | null = null;
       for (const candidate of desiredCodecs) {
@@ -650,7 +639,7 @@ self.onmessage = async (event: MessageEvent<WorkerInbound>) => {
           height: msg.height,
           bitrate: msg.bitrate,
           framerate: msg.fps,
-        });
+        }).catch(() => ({ supported: false }));
         if (support.supported) {
           selectedCodec = candidate;
           break;
@@ -662,24 +651,92 @@ self.onmessage = async (event: MessageEvent<WorkerInbound>) => {
         return;
       }
 
+      const useMp4 = msg.container === 'mp4' && selectedCodec.startsWith('avc1');
+      activeContainer = useMp4 ? 'mp4' : 'webm';
+
+      // Probe AudioEncoder codec matching target container (AAC or Opus for MP4, Opus for WebM)
+      const audioSampleRate = msg.audioSampleRate || 48000;
+      const audioChannels = msg.audioChannels || 2;
+      const audioBitrate = msg.audioBitrate || 128000;
+      let selectedAudioCodec: 'mp4a.40.2' | 'opus' | null = null;
+
+      if (typeof AudioEncoder !== 'undefined') {
+        const audioCandidates: Array<'mp4a.40.2' | 'opus'> = useMp4
+          ? ['mp4a.40.2', 'opus']
+          : ['opus'];
+        for (const cand of audioCandidates) {
+          const sup = await AudioEncoder.isConfigSupported({
+            codec: cand,
+            sampleRate: audioSampleRate,
+            numberOfChannels: audioChannels,
+            bitrate: audioBitrate,
+          }).catch(() => ({ supported: false }));
+          if (sup.supported) {
+            selectedAudioCodec = cand;
+            break;
+          }
+        }
+      }
+
       encodedChunksCount = 0;
-      if (msg.container === 'mp4' && selectedCodec.startsWith('avc1')) {
-        muxer = new MinimalMp4Muxer(msg.width, msg.height, msg.fps);
+      approxEncodedBytes = 0;
+      mp4Muxer = null;
+      mp4Target = null;
+      webmMuxer = null;
+      webmTarget = null;
+
+      if (useMp4) {
+        mp4Target = new Mp4Target();
+        mp4Muxer = new Mp4Muxer({
+          target: mp4Target,
+          fastStart: 'in-memory',
+          firstTimestampBehavior: 'offset',
+          video: {
+            codec: 'avc',
+            width: msg.width,
+            height: msg.height,
+          },
+          ...(selectedAudioCodec
+            ? {
+                audio: {
+                  codec: selectedAudioCodec === 'mp4a.40.2' ? 'aac' : 'opus',
+                  numberOfChannels: audioChannels,
+                  sampleRate: audioSampleRate,
+                },
+              }
+            : {}),
+        });
       } else {
-        activeContainer = 'webm';
-        muxer = new MinimalWebMMuxer(
-          msg.width,
-          msg.height,
-          selectedCodec.startsWith('vp09') ? 'V_VP9' : 'V_VP8'
-        );
+        webmTarget = new WebMTarget();
+        webmMuxer = new WebMMuxer({
+          target: webmTarget,
+          firstTimestampBehavior: 'offset',
+          video: {
+            codec: selectedCodec.startsWith('vp09') ? 'V_VP9' : 'V_VP8',
+            width: msg.width,
+            height: msg.height,
+          },
+          ...(selectedAudioCodec
+            ? {
+                audio: {
+                  codec: 'A_OPUS',
+                  numberOfChannels: audioChannels,
+                  sampleRate: audioSampleRate,
+                },
+              }
+            : {}),
+        });
       }
 
       videoEncoder = new VideoEncoder({
-        output: (chunk: EncodedVideoChunk) => {
-          const buf = new Uint8Array(chunk.byteLength);
-          chunk.copyTo(buf);
-          muxer?.addVideoChunk(buf, chunk.timestamp / 1000, chunk.type === 'key');
+        output: (chunk: EncodedVideoChunk, meta?: EncodedVideoChunkMetadata) => {
+          approxEncodedBytes += chunk.byteLength;
           encodedChunksCount += 1;
+          if (mp4Muxer) {
+            mp4Muxer.addVideoChunk(chunk, meta);
+          } else if (webmMuxer) {
+            webmMuxer.addVideoChunk(chunk, meta);
+          }
         },
         error: (err) => {
           self.postMessage({ type: 'ENCODE_ERROR', error: String(err) });
@@ -694,30 +751,28 @@ self.onmessage = async (event: MessageEvent<WorkerInbound>) => {
         framerate: msg.fps,
       });
 
-      // Configure AudioEncoder (Opus) if available and requested
-      if (typeof AudioEncoder !== 'undefined') {
-        const audioConfig: AudioEncoderConfig = {
-          codec: 'opus',
-          sampleRate: msg.audioSampleRate || 48000,
-          numberOfChannels: msg.audioChannels || 2,
-          bitrate: msg.audioBitrate || 128000,
-        };
-        const audioSupport = await AudioEncoder.isConfigSupported(audioConfig).catch(() => ({
-          supported: false,
-        }));
-        if (audioSupport.supported) {
-          audioEncoder = new AudioEncoder({
-            output: (chunk: EncodedAudioChunk) => {
-              const buf = new Uint8Array(chunk.byteLength);
-              chunk.copyTo(buf);
-              muxer?.addAudioChunk(buf, chunk.timestamp / 1000);
-            },
-            error: () => {
-              // Non-fatal: continue video export
-            },
-          });
-          audioEncoder.configure(audioConfig);
-        }
+      activeAudioCodecLabel = selectedAudioCodec === 'mp4a.40.2' ? 'AAC' : selectedAudioCodec === 'opus' ? 'Opus' : 'none';
+
+      if (selectedAudioCodec && typeof AudioEncoder !== 'undefined') {
+        audioEncoder = new AudioEncoder({
+          output: (chunk: EncodedAudioChunk, meta?: EncodedAudioChunkMetadata) => {
+            approxEncodedBytes += chunk.byteLength;
+            if (mp4Muxer) {
+              mp4Muxer.addAudioChunk(chunk, meta);
+            } else if (webmMuxer) {
+              webmMuxer.addAudioChunk(chunk, meta);
+            }
+          },
+          error: () => {
+            // Non-fatal: continue video export
+          },
+        });
+        audioEncoder.configure({
+          codec: selectedAudioCodec,
+          sampleRate: audioSampleRate,
+          numberOfChannels: audioChannels,
+          bitrate: audioBitrate,
+        });
       }
 
       self.postMessage({
@@ -725,6 +780,8 @@ self.onmessage = async (event: MessageEvent<WorkerInbound>) => {
         codec: selectedCodec,
         container: activeContainer,
         audioEncoderReady: Boolean(audioEncoder),
+        audioCodecLabel: activeAudioCodecLabel,
+        muxerEngine: useMp4 ? 'mp4-muxer' : 'webm-muxer',
       });
       return;
     }
@@ -743,14 +800,13 @@ self.onmessage = async (event: MessageEvent<WorkerInbound>) => {
         });
         videoEncoder.encode(frame, { keyFrame: msg.keyFrame });
       } finally {
-        // Strict memory safety: unconditionally release both VideoFrame and ImageBitmap
         if (frame) frame.close();
         msg.bitmap.close();
       }
       self.postMessage({
         type: 'ENCODE_ACK',
         queueSize: videoEncoder.encodeQueueSize,
-        encodedBytes: muxer?.getByteLength() || 0,
+        encodedBytes: approxEncodedBytes,
         chunks: encodedChunksCount,
       });
       return;
@@ -792,8 +848,20 @@ self.onmessage = async (event: MessageEvent<WorkerInbound>) => {
       }
       videoEncoder = null;
       audioEncoder = null;
-      const resultBuffer = muxer ? muxer.finalize() : new ArrayBuffer(0);
-      muxer = null;
+
+      let resultBuffer = new ArrayBuffer(0);
+      if (mp4Muxer && mp4Target) {
+        mp4Muxer.finalize();
+        resultBuffer = mp4Target.buffer;
+      } else if (webmMuxer && webmTarget) {
+        webmMuxer.finalize();
+        resultBuffer = webmTarget.buffer;
+      }
+      mp4Muxer = null;
+      mp4Target = null;
+      webmMuxer = null;
+      webmTarget = null;
+
       const mimeType = activeContainer === 'mp4' ? 'video/mp4' : 'video/webm';
       (self as unknown as Worker).postMessage(
         { type: 'ENCODE_DONE', buffer: resultBuffer, mimeType },
