@@ -36,7 +36,7 @@ import {
   Wand2,
 } from 'lucide-react';
 import { SilenceRegion } from '../core/adapters';
-import { EditCommand } from '../core/commandStore';
+import { ClipAttributeSnapshot, EditCommand } from '../core/commandStore';
 import {
   AspectRatioPreset,
   MediaReference,
@@ -54,6 +54,7 @@ import { aiAccelerator } from '../engine/aiAccelerator';
 import { getMediaThumbnailDataUrl, renderMediaFrameToCanvas } from '../engine/syntheticFootage';
 import { AudioMixer } from './AudioMixer';
 import { BezierCurveGraph } from './BezierCurveGraph';
+import { PresetEffectsStudio } from './PresetEffectsStudio';
 import { ProgramMonitor } from './ProgramMonitor';
 import { VideoScopes } from './VideoScopes';
 
@@ -73,6 +74,8 @@ interface ProWorkspaceProps {
   playheadFrame: number;
   isPlaying: boolean;
   selectedClipId: string | null;
+  copiedAttributes: ClipAttributeSnapshot | null;
+  onCopyAttributes: (clip: OtioClip) => void;
   activeTool: ProEditTool;
   onChangeTool: (tool: ProEditTool) => void;
   onSelectClip: (clipId: string | null) => void;
@@ -99,6 +102,8 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
   playheadFrame,
   isPlaying,
   selectedClipId,
+  copiedAttributes,
+  onCopyAttributes,
   activeTool,
   onChangeTool,
   onSelectClip,
@@ -1061,89 +1066,34 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
               </div>
             )}
 
-            {inspectorTab === 'effects' && activeClip && (
+            {inspectorTab === 'effects' && (
               <div className="space-y-3">
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-semibold text-white">Active Effect Stack</span>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onDispatch({
-                        type: 'ADD_EFFECT',
-                        clipId: activeClip.id,
-                        effect: {
-                          name: 'Film Halation Glow',
-                          effect_name: 'halation_glow',
-                          enabled: true,
-                          sourceMode: 'pro',
-                          metadata: { radius: 12 },
-                        },
-                      })
-                    }
-                    className="inline-flex items-center gap-1 rounded bg-blue-600 hover:bg-blue-500 px-2 py-1 text-[10px] font-semibold text-white"
-                  >
-                    <Plus className="w-3 h-3" />
-                    <span>Add FX</span>
-                  </button>
-                </div>
+                <PresetEffectsStudio
+                  timeline={timeline}
+                  activeClip={activeClip}
+                  playheadFrame={playheadFrame}
+                  copiedAttributes={copiedAttributes}
+                  onCopyAttributes={onCopyAttributes}
+                  onDispatch={onDispatch}
+                  compact
+                />
 
-                {activeClip.effects.length === 0 ? (
-                  <p className="text-[11px] text-[#838da3]">No custom effects on this clip yet.</p>
-                ) : (
-                  <div className="space-y-1.5">
-                    {activeClip.effects.map((fx) => (
-                      <div
-                        key={fx.id}
-                        className="flex items-center justify-between rounded bg-[#1f232e] border border-[#2d3344] px-2.5 py-1.5"
-                      >
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onDispatch({
-                              type: 'TOGGLE_EFFECT',
-                              clipId: activeClip.id,
-                              effectId: fx.id,
-                            })
-                          }
-                          className={`text-xs font-medium ${
-                            fx.enabled ? 'text-white' : 'text-[#6c758a] line-through'
-                          }`}
-                        >
-                          {fx.name}
-                        </button>
-                        <button
-                          type="button"
-                          aria-label={`Remove ${fx.name}`}
-                          onClick={() =>
-                            onDispatch({
-                              type: 'REMOVE_EFFECT',
-                              clipId: activeClip.id,
-                              effectId: fx.id,
-                            })
-                          }
-                          className="text-[#858fa3] hover:text-red-400"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    ))}
+                {activeClip && (
+                  <div className="rounded-lg border border-[#2a3245] bg-[#131720] p-2.5 text-[10px] text-[#98a5be] space-y-1">
+                    <div className="font-semibold text-white">Simple Mode Modifier Layer</div>
+                    <div className="font-mono-tabular">
+                      Vol Offset: {activeClip.metadata['cutcraft.simple'].volumeOffset >= 0 ? '+' : ''}
+                      {Math.round(activeClip.metadata['cutcraft.simple'].volumeOffset * 100)}%
+                    </div>
+                    <div className="font-mono-tabular">
+                      Glow Offset: {activeClip.metadata['cutcraft.simple'].glowOffset >= 0 ? '+' : ''}
+                      {Math.round(activeClip.metadata['cutcraft.simple'].glowOffset * 100)}%
+                    </div>
+                    <div className="font-mono-tabular">
+                      Speed Mult: {activeClip.metadata['cutcraft.simple'].speedMultiplier}x
+                    </div>
                   </div>
                 )}
-
-                <div className="rounded-lg border border-[#2a3245] bg-[#131720] p-2.5 text-[11px] text-[#98a5be] space-y-1">
-                  <div className="font-semibold text-white">Simple Mode Modifier Layer</div>
-                  <div className="font-mono-tabular">
-                    Vol Offset: {activeClip.metadata['cutcraft.simple'].volumeOffset >= 0 ? '+' : ''}
-                    {Math.round(activeClip.metadata['cutcraft.simple'].volumeOffset * 100)}%
-                  </div>
-                  <div className="font-mono-tabular">
-                    Glow Offset: {activeClip.metadata['cutcraft.simple'].glowOffset >= 0 ? '+' : ''}
-                    {Math.round(activeClip.metadata['cutcraft.simple'].glowOffset * 100)}%
-                  </div>
-                  <div className="font-mono-tabular">
-                    Speed Mult: {activeClip.metadata['cutcraft.simple'].speedMultiplier}x
-                  </div>
-                </div>
               </div>
             )}
 

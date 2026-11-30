@@ -5,12 +5,16 @@ import {
   Redo2,
   Undo2,
 } from 'lucide-react';
-import { CommandStore, EditCommand } from './core/commandStore';
+import { ClipAttributeSnapshot, CommandStore, EditCommand } from './core/commandStore';
 import {
   MediaReference,
+  OtioClip,
   OtioTimeline,
+  findClipById,
   getTimelineDuration,
+  getTimelineTracks,
 } from './core/otioSchema';
+import { SHORTCUT_PROFILES, ShortcutProfileId } from './core/presetRegistry';
 import { rationalTime, timeRange, toTimecode, zeroTime } from './core/rationalTime';
 import { createSeedTimeline, generateDeterministicWaveform } from './core/seedProject';
 import { audioEngine, decodeImportedAudioFile } from './engine/audioEngine';
@@ -39,12 +43,25 @@ export default function App() {
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [selectedClipId, setSelectedClipId] = useState<string | null>('clip-main-01');
   const [activeTool, setActiveTool] = useState<ProEditTool>('select');
+  const [copiedAttributes, setCopiedAttributes] = useState<ClipAttributeSnapshot | null>(null);
   const [showExportModal, setShowExportModal] = useState<boolean>(false);
   const [showOtioModal, setShowOtioModal] = useState<boolean>(false);
   const [storageBackend, setStorageBackend] = useState<'opfs' | 'indexeddb'>('indexeddb');
   const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth < 768 : false
   );
+
+  const handleCopyAttributes = useCallback((clip: OtioClip) => {
+    const pro = clip.metadata['cutcraft.pro'];
+    const stack = clip.metadata['ntkcutstudio.presetStack'] || [];
+    setCopiedAttributes({
+      sourceClipName: clip.name,
+      presetStack: JSON.parse(JSON.stringify(stack)),
+      color: { ...pro.color },
+      transform: { ...pro.transform },
+      audio: { ...pro.audio },
+    });
+  }, []);
 
   // Subscribe to deterministic CommandStore updates + persist to OPFS/IDB
   useEffect(() => {
@@ -151,8 +168,12 @@ export default function App() {
     }
   }, [isPlaying, playheadFrame, fps, timeline]);
 
-  // Global NLE keyboard shortcuts (Space, Cmd/Ctrl+Z, V/B/T/R/Y/U/X, Shift+B, M)
+  // Global NLE keyboard shortcuts honoring active profile (Default / Premiere Pro / DaVinci / CapCut)
   useEffect(() => {
+    const profileId = (timeline.metadata['ntkcutstudio.shortcutProfile'] ||
+      'default') as ShortcutProfileId;
+    const bindings = (SHORTCUT_PROFILES[profileId] || SHORTCUT_PROFILES.default).bindings;
+
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (
@@ -174,36 +195,96 @@ export default function App() {
         handleTogglePlay();
         return;
       }
+
+      const k = e.key.toLowerCase();
+
+      // Copy / Paste Clip Attributes (Alt+C / Alt+V across both modes)
+      if (e.altKey && k === 'c' && selectedClipId) {
+        const found = findClipById(timeline, selectedClipId);
+        if (found) {
+          e.preventDefault();
+          handleCopyAttributes(found.clip);
+        }
+        return;
+      }
+      if (e.altKey && k === 'v' && selectedClipId && copiedAttributes) {
+        e.preventDefault();
+        handleDispatch({
+          type: 'PASTE_CLIP_ATTRIBUTES',
+          targetClipId: selectedClipId,
+          snapshot: copiedAttributes,
+        });
+        return;
+      }
+
+      // Apply Default Transition (Shift+D across both modes)
+      if (e.shiftKey && k === 'd') {
+        const v1 = getTimelineTracks(timeline).find((t) => t.kind === 'Video');
+        if (v1) {
+          e.preventDefault();
+          handleDispatch({
+            type: 'APPLY_TRANSITION_PRESET',
+            trackId: v1.id,
+            afterClipId: selectedClipId || undefined,
+            transitionType: 'SMPTE_Dissolve',
+            name: 'Cross Dissolve',
+            durationSec: 0.7,
+          });
+        }
+        return;
+      }
+
       if (mode === 'pro') {
-        const k = e.key.toLowerCase();
-        if (e.shiftKey && k === 'b') {
+        const bladeKey = bindings.bladeTool.toLowerCase();
+        const selectKey = bindings.selectTool.toLowerCase();
+        const rippleKey = bindings.rippleTool.toLowerCase();
+        const rollKey = bindings.rollTool.toLowerCase();
+        const slipKey = bindings.slipTool.toLowerCase();
+        const slideKey = bindings.slideTool.toLowerCase();
+        const rateKey = bindings.rateTool.toLowerCase();
+
+        if (e.shiftKey && k === bladeKey) {
           e.preventDefault();
           handleDispatch({ type: 'RAZOR_ALL', splitFrame: playheadFrame });
-        } else if (k === 'v') setActiveTool('select');
-        else if (k === 'b') setActiveTool('blade');
-        else if (k === 't') setActiveTool('ripple');
-        else if (k === 'r') setActiveTool('roll');
-        else if (k === 'y') setActiveTool('slip');
-        else if (k === 'u') setActiveTool('slide');
-        else if (k === 'x') setActiveTool('rate');
-        else if (k === 'm') {
-          handleDispatch({
-            type: 'ADD_MARKER',
-            name: `Marker ${timeline.metadata['cutcraft.markers'].length + 1}`,
-            frame: playheadFrame,
-            color: 'CYAN',
-          });
+        } else if (!e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
+          if (k === selectKey) setActiveTool('select');
+          else if (k === bladeKey) setActiveTool('blade');
+          else if (k === rippleKey) setActiveTool('ripple');
+          else if (k === rollKey) setActiveTool('roll');
+          else if (k === slipKey) setActiveTool('slip');
+          else if (k === slideKey) setActiveTool('slide');
+          else if (k === rateKey) setActiveTool('rate');
+          else if (k === 'm') {
+            handleDispatch({
+              type: 'ADD_MARKER',
+              name: `Marker ${timeline.metadata['cutcraft.markers'].length + 1}`,
+              frame: playheadFrame,
+              color: 'CYAN',
+            });
+          }
         }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [mode, playheadFrame, timeline, handleDispatch, handleUndo, handleRedo, handleTogglePlay]);
+  }, [
+    mode,
+    playheadFrame,
+    selectedClipId,
+    copiedAttributes,
+    timeline,
+    handleCopyAttributes,
+    handleDispatch,
+    handleUndo,
+    handleRedo,
+    handleTogglePlay,
+  ]);
 
   // Real local file import (MP4/WebM/MOV/JPG/PNG/WAV/MP3) with OPFS caching & waveform decoding
   const handleImportFiles = useCallback(
-    async (files: FileList | null) => {
-      if (!files || files.length === 0) return;
+    async (files: FileList | null): Promise<MediaReference[]> => {
+      if (!files || files.length === 0) return [];
+      const imported: MediaReference[] = [];
       for (const file of Array.from(files)) {
         const mediaId = `imported-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
         const objectUrl = URL.createObjectURL(file);
@@ -279,7 +360,9 @@ export default function App() {
         };
 
         handleDispatch({ type: 'ADD_MEDIA_TO_BIN', media: newMedia });
+        imported.push(newMedia);
       }
+      return imported;
     },
     [fps, handleDispatch]
   );
@@ -459,11 +542,14 @@ export default function App() {
             playheadFrame={playheadFrame}
             isPlaying={isPlaying}
             selectedClipId={selectedClipId}
+            copiedAttributes={copiedAttributes}
+            onCopyAttributes={handleCopyAttributes}
             onSelectClip={setSelectedClipId}
             onSeekFrame={handleSeekFrame}
             onTogglePlay={handleTogglePlay}
             onDispatch={handleDispatch}
-            onImportFiles={(files) => void handleImportFiles(files)}
+            onImportFiles={handleImportFiles}
+            onOpenExport={() => setShowExportModal(true)}
           />
         ) : mode === 'simple' ? (
           <SimpleWorkspace
@@ -471,11 +557,14 @@ export default function App() {
             playheadFrame={playheadFrame}
             isPlaying={isPlaying}
             selectedClipId={selectedClipId}
+            copiedAttributes={copiedAttributes}
+            onCopyAttributes={handleCopyAttributes}
             onSelectClip={setSelectedClipId}
             onSeekFrame={handleSeekFrame}
             onTogglePlay={handleTogglePlay}
             onDispatch={handleDispatch}
-            onImportFiles={(files) => void handleImportFiles(files)}
+            onImportFiles={handleImportFiles}
+            onOpenExport={() => setShowExportModal(true)}
           />
         ) : (
           <ProWorkspace
@@ -483,6 +572,8 @@ export default function App() {
             playheadFrame={playheadFrame}
             isPlaying={isPlaying}
             selectedClipId={selectedClipId}
+            copiedAttributes={copiedAttributes}
+            onCopyAttributes={handleCopyAttributes}
             activeTool={activeTool}
             onChangeTool={setActiveTool}
             onSelectClip={setSelectedClipId}
@@ -508,6 +599,7 @@ export default function App() {
           timeline={timeline}
           storageBackend={storageBackend}
           onImportTimeline={(tl) => handleDispatch({ type: 'REPLACE_TIMELINE', timeline: tl })}
+          onImportSrt={(segments) => handleDispatch({ type: 'IMPORT_SRT_CAPTIONS', segments })}
           onClose={() => setShowOtioModal(false)}
         />
       )}

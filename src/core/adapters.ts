@@ -12,6 +12,8 @@ import {
   TranscriptSegment,
 } from './otioSchema';
 import { RationalTime, TimeRange } from './rationalTime';
+import { CubeLutData } from './cubeLut';
+import { PresetBlendMode, RichTransitionType } from './presetRegistry';
 
 export type OpaqueFrameSurface = unknown;
 export type OpaqueRenderTarget = unknown;
@@ -67,13 +69,28 @@ export interface CompositorLayer<TSurface = OpaqueFrameSurface> {
   saturation: number;
   temperature: number;
   glow: number;
+  vignette?: number;
+  grain?: number;
+  sharpen?: number;
+  rgbSplit?: number;
+  motionBlur?: number;
+  tintOverlay?: { hex: string; blendMode: PresetBlendMode; opacity: number } | null;
+  activeLut?: { lut: CubeLutData; intensity: number } | null;
   transitionAlpha?: number;
+  transitionType?: RichTransitionType;
+  transitionProgress?: number; // 0..1 across transition span
+  isIncomingTransition?: boolean;
+  framingMode?: 'blur-fill' | 'smart-crop' | 'fit-bars';
+  collageLayout?: 'single' | 'grid-2up' | 'grid-3up' | 'grid-4up';
+  collageSources?: TSurface[];
   textOverlay?: {
     text: string;
     fontSize: number;
     color: string;
     backgroundColor: string;
     positionY: number;
+    animation?: 'none' | 'kinetic-pop' | 'slide-up' | 'cinema-fade' | 'karaoke-highlight';
+    localFrame?: number;
   };
 }
 

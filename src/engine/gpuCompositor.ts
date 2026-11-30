@@ -6,6 +6,7 @@
  */
 
 import { CompositorLayer, GpuCompositor } from '../core/adapters';
+import { CubeLutData, sampleCubeLut } from '../core/cubeLut';
 import { PreviewResolution } from '../core/otioSchema';
 
 export type BrowserFrameSource = VideoFrame | ImageBitmap | HTMLCanvasElement;
@@ -121,6 +122,75 @@ export class BrowserGpuCompositor implements GpuCompositor<HTMLCanvasElement, Br
 
   private renderWidth = 960;
   private renderHeight = 540;
+  private grainTile: HTMLCanvasElement | null = null;
+  private lutScratch: HTMLCanvasElement | null = null;
+  private lutScratchCtx: CanvasRenderingContext2D | null = null;
+  private frameCounter = 0;
+
+  private ensureGrainTile(): HTMLCanvasElement | null {
+    if (this.grainTile) return this.grainTile;
+    try {
+      const tile = document.createElement('canvas');
+      tile.width = 128;
+      tile.height = 128;
+      const gctx = tile.getContext('2d');
+      if (!gctx) return null;
+      const img = gctx.createImageData(128, 128);
+      let seed = 1337;
+      for (let i = 0; i < img.data.length; i += 4) {
+        seed = (seed * 16807) % 2147483647;
+        const v = seed & 255;
+        img.data[i] = v;
+        img.data[i + 1] = v;
+        img.data[i + 2] = v;
+        img.data[i + 3] = 255;
+      }
+      gctx.putImageData(img, 0, 0);
+      this.grainTile = tile;
+      return tile;
+    } catch {
+      return null;
+    }
+  }
+
+  private applyCubeLutToOffscreen(lut: CubeLutData, intensity: number): void {
+    if (!this.offscreenCompose || !this.offscreenCtx || intensity <= 0.01) return;
+    const w = this.renderWidth;
+    const h = this.renderHeight;
+    // Cap LUT sampling width to 360px for smooth 60fps real-time playback & scrubbing
+    const lw = Math.min(w, 360);
+    const lh = Math.max(1, Math.round((lw / Math.max(1, w)) * h));
+    if (!this.lutScratch) {
+      this.lutScratch = document.createElement('canvas');
+      this.lutScratchCtx = this.lutScratch.getContext('2d', { willReadFrequently: true });
+    }
+    if (!this.lutScratch || !this.lutScratchCtx) return;
+    if (this.lutScratch.width !== lw || this.lutScratch.height !== lh) {
+      this.lutScratch.width = lw;
+      this.lutScratch.height = lh;
+    }
+    this.lutScratchCtx.drawImage(this.offscreenCompose, 0, 0, lw, lh);
+    const imgData = this.lutScratchCtx.getImageData(0, 0, lw, lh);
+    const d = imgData.data;
+    const inv255 = 1 / 255;
+    const k = Math.max(0, Math.min(1, intensity));
+    const invK = 1 - k;
+    for (let i = 0; i < d.length; i += 4) {
+      const r0 = d[i] * inv255;
+      const g0 = d[i + 1] * inv255;
+      const b0 = d[i + 2] * inv255;
+      const [lr, lg, lb] = sampleCubeLut(lut, r0, g0, b0);
+      d[i] = Math.round((r0 * invK + lr * k) * 255);
+      d[i + 1] = Math.round((g0 * invK + lg * k) * 255);
+      d[i + 2] = Math.round((b0 * invK + lb * k) * 255);
+    }
+    this.lutScratchCtx.putImageData(imgData, 0, 0);
+    this.offscreenCtx.save();
+    this.offscreenCtx.setTransform(1, 0, 0, 1, 0, 0);
+    this.offscreenCtx.globalAlpha = 1;
+    this.offscreenCtx.drawImage(this.lutScratch, 0, 0, w, h);
+    this.offscreenCtx.restore();
+  }
 
   async initialize(canvas: HTMLCanvasElement): Promise<'webgpu' | 'webgl2' | 'canvas2d'> {
     this.canvas = canvas;
@@ -305,25 +375,113 @@ export class BrowserGpuCompositor implements GpuCompositor<HTMLCanvasElement, Br
 
     const sorted = [...layers].sort((a, b) => a.zIndex - b.zIndex);
     let primaryColorLayer: BrowserCompositorLayer | null = null;
+    let activePostFxLayer: BrowserCompositorLayer | null = null;
+    let activeTransitionFx: { type: NonNullable<BrowserCompositorLayer['transitionType']>; progress: number } | null = null;
+    this.frameCounter = (this.frameCounter + 1) % 60000;
 
     for (const layer of sorted) {
       if (!primaryColorLayer && !layer.textOverlay) {
         primaryColorLayer = layer;
       }
+      if (!layer.textOverlay && (layer.activeLut || layer.vignette || layer.grain || layer.tintOverlay)) {
+        activePostFxLayer = layer;
+      }
+      if (layer.transitionType && layer.transitionProgress !== undefined) {
+        activeTransitionFx = { type: layer.transitionType, progress: layer.transitionProgress };
+      }
 
       ctx.save();
-      const alpha = Math.max(0, Math.min(1, layer.opacity * (layer.transitionAlpha ?? 1)));
+      const tType = layer.transitionType;
+      const tProg = layer.transitionProgress ?? 0;
+      const isInc = Boolean(layer.isIncomingTransition);
+
+      // Compute transition-specific alpha & geometric transforms for all 12 built-in transitions
+      let alpha = Math.max(0, Math.min(1, layer.opacity * (layer.transitionAlpha ?? 1)));
+      let extraTx = 0;
+      let extraTy = 0;
+      let extraScaleX = 1;
+      let extraScaleY = 1;
+      let extraRotDeg = 0;
+
+      if (tType && layer.transitionProgress !== undefined) {
+        const eased = tProg < 0.5 ? 2 * tProg * tProg : 1 - Math.pow(-2 * tProg + 2, 2) / 2;
+        if (tType === 'Dip_To_Black' || tType === 'Dip_To_White') {
+          alpha = layer.opacity * (isInc ? Math.max(0, (tProg - 0.5) * 2) : Math.max(0, (0.5 - tProg) * 2));
+        } else if (tType === 'Wipe_Left') {
+          alpha = layer.opacity;
+          if (isInc) {
+            const cutX = w * (1 - eased);
+            ctx.beginPath();
+            ctx.rect(cutX, 0, w - cutX, h);
+            ctx.clip();
+          }
+        } else if (tType === 'Slide_Push') {
+          alpha = layer.opacity;
+          extraTx = isInc ? (1 - eased) * w : -eased * w;
+        } else if (tType === 'Smooth_Zoom') {
+          const punch = isInc ? 1.42 - eased * 0.42 : 1 + eased * 0.45;
+          extraScaleX = punch;
+          extraScaleY = punch;
+        } else if (tType === 'Whip_Spin') {
+          extraRotDeg = isInc ? (1 - eased) * -90 : eased * 90;
+          const spinScale = 1 + Math.sin(tProg * Math.PI) * 0.25;
+          extraScaleX = spinScale;
+          extraScaleY = spinScale;
+        } else if (tType === 'Flip_3D') {
+          const angle = tProg * Math.PI;
+          const cosVal = Math.cos(angle);
+          if ((!isInc && cosVal < 0) || (isInc && cosVal >= 0)) {
+            alpha = 0;
+          } else {
+            alpha = layer.opacity;
+            extraScaleX = Math.max(0.04, Math.abs(cosVal));
+            extraScaleY = 1 - Math.sin(angle) * 0.08;
+          }
+        } else if (tType === 'Glitch_RGB') {
+          const jitter = Math.sin(tProg * 42) * Math.sin(tProg * Math.PI) * w * 0.03;
+          extraTx = isInc ? -jitter : jitter;
+        } else if (tType === 'Audio_Sweep') {
+          extraScaleX = 1 + Math.sin(tProg * Math.PI) * 0.08;
+          extraScaleY = 1 + Math.sin(tProg * Math.PI) * 0.08;
+        }
+      }
+
+      if (alpha <= 0.002) {
+        ctx.restore();
+        continue;
+      }
       ctx.globalAlpha = alpha;
 
       // Apply transform around frame center
-      const tx = w / 2 + layer.positionX * w * 0.5;
-      const ty = h / 2 + layer.positionY * h * 0.5;
+      const tx = w / 2 + layer.positionX * w * 0.5 + extraTx;
+      const ty = h / 2 + layer.positionY * h * 0.5 + extraTy;
       ctx.translate(tx, ty);
-      ctx.rotate((layer.rotationDeg * Math.PI) / 180);
-      ctx.scale(layer.scaleX, layer.scaleY);
+      ctx.rotate(((layer.rotationDeg + extraRotDeg) * Math.PI) / 180);
+      ctx.scale(layer.scaleX * extraScaleX, layer.scaleY * extraScaleY);
 
       if (layer.textOverlay) {
         const txt = layer.textOverlay;
+        const lf = txt.localFrame ?? 20;
+        const anim = txt.animation ?? 'none';
+
+        let textScale = 1;
+        let textYOffset = 0;
+        let textAlpha = 1;
+        if (anim === 'kinetic-pop') {
+          const t = Math.min(1, lf / 10);
+          textScale = 0.65 + (1 - Math.pow(1 - t, 3)) * 0.35 + Math.sin(t * Math.PI) * 0.08;
+        } else if (anim === 'slide-up') {
+          const t = Math.min(1, lf / 12);
+          textYOffset = (1 - (1 - Math.pow(1 - t, 3))) * h * 0.08;
+          textAlpha = t;
+        } else if (anim === 'cinema-fade') {
+          textAlpha = Math.min(1, lf / 18);
+        } else if (anim === 'karaoke-highlight') {
+          const pulse = 1 + Math.sin(lf * 0.25) * 0.025;
+          textScale = pulse;
+        }
+
+        ctx.globalAlpha *= textAlpha;
         const scaledFont = Math.max(12, Math.round((txt.fontSize / 1080) * h));
         ctx.font = `700 ${scaledFont}px "Plus Jakarta Sans", sans-serif`;
         ctx.textAlign = 'center';
@@ -333,40 +491,330 @@ export class BrowserGpuCompositor implements GpuCompositor<HTMLCanvasElement, Br
         const padY = scaledFont * 0.35;
         const boxW = Math.min(w * 0.9, metrics.width + padX * 2);
         const boxH = scaledFont + padY * 2;
-        const yOff = (txt.positionY - 0.5) * h;
+        const yOff = (txt.positionY - 0.5) * h + textYOffset;
+
+        ctx.save();
+        ctx.translate(0, yOff);
+        ctx.scale(textScale, textScale);
 
         ctx.fillStyle = txt.backgroundColor;
         ctx.beginPath();
-        ctx.roundRect(-boxW / 2, yOff - boxH / 2, boxW, boxH, Math.max(4, scaledFont * 0.25));
+        ctx.roundRect(-boxW / 2, -boxH / 2, boxW, boxH, Math.max(4, scaledFont * 0.25));
         ctx.fill();
 
         ctx.fillStyle = txt.color;
-        ctx.fillText(txt.text, 0, yOff, w * 0.86);
+        ctx.fillText(txt.text, 0, 0, w * 0.86);
+        ctx.restore();
       } else {
-        // Apply per-layer color grading when in Canvas2D mode
-        if (this.backend === 'canvas2d') {
+        // Apply per-layer color grading + clarity/sharpen boost
+        const buildColorFilter = () => {
+          const sharpenBoost = (layer.sharpen ?? 0) * 0.22;
+          if (this.backend !== 'canvas2d') {
+            return sharpenBoost > 0.01 ? `contrast(${(1 + sharpenBoost).toFixed(2)})` : 'none';
+          }
           const bright = Math.max(0.2, Math.pow(2, layer.exposure) * (1 + layer.glow * 0.14));
-          const contrast = Math.max(0.2, layer.contrast);
+          const contrast = Math.max(0.2, layer.contrast * (1 + sharpenBoost));
           const sat = Math.max(0, layer.saturation);
           const sepia = layer.temperature > 0 ? Math.min(0.45, layer.temperature * 0.4) : 0;
           const hue = layer.temperature < 0 ? layer.temperature * 24 : 0;
-          ctx.filter = `brightness(${bright.toFixed(2)}) contrast(${contrast.toFixed(
+          return `brightness(${bright.toFixed(2)}) contrast(${contrast.toFixed(
             2
           )}) saturate(${sat.toFixed(2)}) sepia(${sepia.toFixed(2)}) hue-rotate(${hue.toFixed(0)}deg)`;
+        };
+
+        const colorFilter = buildColorFilter();
+
+        const getSourceDims = (src: CanvasImageSource): { sw: number; sh: number } => {
+          const anySrc = src as unknown as {
+            videoWidth?: number;
+            videoHeight?: number;
+            naturalWidth?: number;
+            naturalHeight?: number;
+            width?: number;
+            height?: number;
+          };
+          const sw = anySrc.videoWidth || anySrc.naturalWidth || anySrc.width || w;
+          const sh = anySrc.videoHeight || anySrc.naturalHeight || anySrc.height || h;
+          return { sw: Math.max(1, sw), sh: Math.max(1, sh) };
+        };
+
+        const drawImageCover = (
+          src: CanvasImageSource,
+          dx: number,
+          dy: number,
+          dw: number,
+          dh: number
+        ) => {
+          const { sw, sh } = getSourceDims(src);
+          const srcRatio = sw / sh;
+          const dstRatio = dw / dh;
+          let sx = 0;
+          let sy = 0;
+          let cropW = sw;
+          let cropH = sh;
+          if (srcRatio > dstRatio) {
+            cropW = sh * dstRatio;
+            sx = (sw - cropW) / 2;
+          } else {
+            cropH = sw / dstRatio;
+            sy = (sh - cropH) / 2;
+          }
+          ctx.drawImage(src, sx, sy, cropW, cropH, dx, dy, dw, dh);
+        };
+
+        const drawImageContain = (
+          src: CanvasImageSource,
+          maxW: number,
+          maxH: number
+        ) => {
+          const { sw, sh } = getSourceDims(src);
+          const scale = Math.min(maxW / sw, maxH / sh);
+          const dw = sw * scale;
+          const dh = sh * scale;
+          ctx.drawImage(src, -dw / 2, -dh / 2, dw, dh);
+        };
+
+        if (
+          layer.collageLayout &&
+          layer.collageLayout !== 'single' &&
+          layer.collageSources &&
+          layer.collageSources.length >= 2
+        ) {
+          // Multi-Photo Collage Grid rendering (orientation-aware 2-Up, 3-Up Story, 4-Up 2x2)
+          const gap = Math.max(4, Math.round(Math.min(w, h) * 0.014));
+          const isPortrait = h > w * 1.1;
+          const cells: Array<{ x: number; y: number; cw: number; ch: number }> = [];
+          if (layer.collageLayout === 'grid-2up') {
+            if (isPortrait) {
+              const cw = w - gap * 2;
+              const ch = (h - gap * 3) / 2;
+              cells.push(
+                { x: -w / 2 + gap, y: -h / 2 + gap, cw, ch },
+                { x: -w / 2 + gap, y: -h / 2 + gap * 2 + ch, cw, ch }
+              );
+            } else {
+              const cw = (w - gap * 3) / 2;
+              const ch = h - gap * 2;
+              cells.push(
+                { x: -w / 2 + gap, y: -h / 2 + gap, cw, ch },
+                { x: -w / 2 + gap * 2 + cw, y: -h / 2 + gap, cw, ch }
+              );
+            }
+          } else if (layer.collageLayout === 'grid-3up') {
+            if (isPortrait) {
+              const topH = (h - gap * 3) * 0.54;
+              const botH = h - gap * 3 - topH;
+              const halfW = (w - gap * 3) / 2;
+              cells.push(
+                { x: -w / 2 + gap, y: -h / 2 + gap, cw: w - gap * 2, ch: topH },
+                { x: -w / 2 + gap, y: -h / 2 + gap * 2 + topH, cw: halfW, ch: botH },
+                { x: -w / 2 + gap * 2 + halfW, y: -h / 2 + gap * 2 + topH, cw: halfW, ch: botH }
+              );
+            } else {
+              const leftW = (w - gap * 3) * 0.56;
+              const rightW = w - gap * 3 - leftW;
+              const halfH = (h - gap * 3) / 2;
+              cells.push(
+                { x: -w / 2 + gap, y: -h / 2 + gap, cw: leftW, ch: h - gap * 2 },
+                { x: -w / 2 + gap * 2 + leftW, y: -h / 2 + gap, cw: rightW, ch: halfH },
+                { x: -w / 2 + gap * 2 + leftW, y: -h / 2 + gap * 2 + halfH, cw: rightW, ch: halfH }
+              );
+            }
+          } else {
+            const cw = (w - gap * 3) / 2;
+            const ch = (h - gap * 3) / 2;
+            cells.push(
+              { x: -w / 2 + gap, y: -h / 2 + gap, cw, ch },
+              { x: -w / 2 + gap * 2 + cw, y: -h / 2 + gap, cw, ch },
+              { x: -w / 2 + gap, y: -h / 2 + gap * 2 + ch, cw, ch },
+              { x: -w / 2 + gap * 2 + cw, y: -h / 2 + gap * 2 + ch, cw, ch }
+            );
+          }
+
+          ctx.fillStyle = '#0b0d12';
+          ctx.fillRect(-w / 2, -h / 2, w, h);
+          ctx.filter = colorFilter;
+          cells.forEach((cell, idx) => {
+            const src = layer.collageSources![idx % layer.collageSources!.length] as CanvasImageSource;
+            ctx.save();
+            ctx.beginPath();
+            ctx.roundRect(cell.x, cell.y, cell.cw, cell.ch, 6);
+            ctx.clip();
+            drawImageCover(src, cell.x, cell.y, cell.cw, cell.ch);
+            ctx.restore();
+          });
+          ctx.filter = 'none';
+        } else if (layer.framingMode === 'blur-fill') {
+          const src = layer.source as CanvasImageSource;
+          ctx.save();
+          ctx.filter = `${colorFilter === 'none' ? '' : `${colorFilter} `}blur(16px) brightness(0.58)`.trim();
+          drawImageCover(src, -w * 0.56, -h * 0.56, w * 1.12, h * 1.12);
+          ctx.restore();
+
+          ctx.save();
+          ctx.shadowColor = 'rgba(0, 0, 0, 0.55)';
+          ctx.shadowBlur = 18;
+          ctx.filter = colorFilter;
+          drawImageContain(src, w * 0.94, h * 0.94);
+          ctx.restore();
+          ctx.filter = 'none';
+        } else if (layer.framingMode === 'fit-bars') {
+          ctx.fillStyle = '#07090d';
+          ctx.fillRect(-w / 2, -h / 2, w, h);
+          ctx.filter = colorFilter;
+          drawImageContain(layer.source as CanvasImageSource, w, h);
+          ctx.filter = 'none';
+        } else {
+          ctx.filter = colorFilter;
+          drawImageCover(layer.source as CanvasImageSource, -w / 2, -h / 2, w, h);
+          ctx.filter = 'none';
         }
-        ctx.drawImage(layer.source as CanvasImageSource, -w / 2, -h / 2, w, h);
-        ctx.filter = 'none';
+
+        // Motion blur directional ghost pass
+        if ((layer.motionBlur ?? 0) > 0.05) {
+          const mb = layer.motionBlur!;
+          const offset = w * 0.018 * mb;
+          ctx.save();
+          ctx.globalAlpha = alpha * Math.min(0.32, mb * 0.28);
+          drawImageCover(layer.source as CanvasImageSource, -w / 2 - offset, -h / 2, w, h);
+          drawImageCover(layer.source as CanvasImageSource, -w / 2 + offset, -h / 2, w, h);
+          ctx.restore();
+        }
+
+        // Chromatic RGB split pass (from preset stack OR Glitch_RGB transition)
+        const glitchBoost =
+          tType === 'Glitch_RGB' ? Math.sin(tProg * Math.PI) * 0.85 : 0;
+        const rgbAmt = Math.min(1, (layer.rgbSplit ?? 0) + glitchBoost);
+        if (rgbAmt > 0.04) {
+          const shift = Math.max(2, w * 0.012 * rgbAmt);
+          ctx.save();
+          ctx.globalCompositeOperation = 'screen';
+          ctx.globalAlpha = alpha * Math.min(0.45, rgbAmt * 0.36);
+          ctx.filter = 'hue-rotate(-55deg) saturate(2.2)';
+          drawImageCover(layer.source as CanvasImageSource, -w / 2 - shift, -h / 2, w, h);
+          ctx.filter = 'hue-rotate(140deg) saturate(2.2)';
+          drawImageCover(layer.source as CanvasImageSource, -w / 2 + shift, -h / 2, w, h);
+          ctx.filter = 'none';
+          ctx.restore();
+        }
 
         if (layer.glow > 0.02 && this.backend === 'canvas2d') {
           ctx.globalCompositeOperation = 'screen';
           ctx.globalAlpha = Math.min(0.45, layer.glow * 0.35) * alpha;
-          ctx.drawImage(layer.source as CanvasImageSource, -w / 2, -h / 2, w, h);
+          drawImageCover(layer.source as CanvasImageSource, -w / 2, -h / 2, w, h);
           ctx.globalCompositeOperation = 'source-over';
         }
       }
       ctx.restore();
     }
     ctx.restore();
+
+    // 1b. Screen-space Post-FX from Composable Preset Stack & Adjustment Layers
+    if (activePostFxLayer?.activeLut) {
+      this.applyCubeLutToOffscreen(
+        activePostFxLayer.activeLut.lut,
+        activePostFxLayer.activeLut.intensity
+      );
+    }
+
+    if (activePostFxLayer?.tintOverlay) {
+      const tint = activePostFxLayer.tintOverlay;
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.globalCompositeOperation =
+        tint.blendMode === 'normal' ? 'source-over' : tint.blendMode;
+      ctx.globalAlpha = tint.opacity;
+      ctx.fillStyle = tint.hex;
+      ctx.fillRect(0, 0, w, h);
+      ctx.restore();
+    }
+
+    if (activePostFxLayer && (activePostFxLayer.grain ?? 0) > 0.02) {
+      const tile = this.ensureGrainTile();
+      if (tile) {
+        ctx.save();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.globalCompositeOperation = 'overlay';
+        ctx.globalAlpha = Math.min(0.32, activePostFxLayer.grain! * 0.28);
+        const pat = ctx.createPattern(tile, 'repeat');
+        if (pat) {
+          const ox = (this.frameCounter * 37) % 128;
+          const oy = (this.frameCounter * 53) % 128;
+          ctx.translate(-ox, -oy);
+          ctx.fillStyle = pat;
+          ctx.fillRect(ox, oy, w + 128, h + 128);
+        }
+        ctx.restore();
+      }
+    }
+
+    if (activePostFxLayer && (activePostFxLayer.vignette ?? 0) > 0.02) {
+      const vig = activePostFxLayer.vignette!;
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      const grad = ctx.createRadialGradient(
+        w / 2,
+        h / 2,
+        Math.min(w, h) * (0.48 - vig * 0.18),
+        w / 2,
+        h / 2,
+        Math.max(w, h) * 0.72
+      );
+      grad.addColorStop(0, 'rgba(0,0,0,0)');
+      grad.addColorStop(1, `rgba(0,0,0,${Math.min(0.85, vig * 0.78).toFixed(2)})`);
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, w, h);
+      ctx.restore();
+    }
+
+    // 1c. Screen-space Optical Transition Overlays (Dip White, Light Leak, Film Burn, Audio Sweep)
+    if (activeTransitionFx) {
+      const { type, progress } = activeTransitionFx;
+      const peak = Math.sin(progress * Math.PI);
+      if (type === 'Dip_To_White') {
+        ctx.save();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.fillStyle = `rgba(255, 255, 255, ${Math.min(1, peak * 1.15).toFixed(2)})`;
+        ctx.fillRect(0, 0, w, h);
+        ctx.restore();
+      } else if (type === 'Light_Leak') {
+        ctx.save();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.globalCompositeOperation = 'screen';
+        const lx = w * (0.15 + progress * 0.7);
+        const grad = ctx.createRadialGradient(lx, h * 0.35, 10, lx, h * 0.35, w * 0.75);
+        grad.addColorStop(0, `rgba(254, 240, 138, ${(peak * 0.85).toFixed(2)})`);
+        grad.addColorStop(0.45, `rgba(249, 115, 22, ${(peak * 0.6).toFixed(2)})`);
+        grad.addColorStop(0.85, `rgba(190, 18, 60, ${(peak * 0.3).toFixed(2)})`);
+        grad.addColorStop(1, 'rgba(0,0,0,0)');
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, w, h);
+        ctx.restore();
+      } else if (type === 'Film_Burn') {
+        ctx.save();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.globalCompositeOperation = 'screen';
+        const grad = ctx.createRadialGradient(w * 0.78, h * 0.5, 8, w * 0.5, h * 0.5, w * 0.85);
+        grad.addColorStop(0, `rgba(254, 249, 195, ${(peak * 0.95).toFixed(2)})`);
+        grad.addColorStop(0.35, `rgba(239, 68, 68, ${(peak * 0.75).toFixed(2)})`);
+        grad.addColorStop(1, 'rgba(0,0,0,0)');
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, w, h);
+        ctx.restore();
+      } else if (type === 'Audio_Sweep') {
+        ctx.save();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.globalCompositeOperation = 'screen';
+        const sx = w * progress;
+        const grad = ctx.createLinearGradient(sx - w * 0.18, 0, sx + w * 0.18, 0);
+        grad.addColorStop(0, 'rgba(56, 189, 248, 0)');
+        grad.addColorStop(0.5, `rgba(56, 189, 248, ${(peak * 0.42).toFixed(2)})`);
+        grad.addColorStop(1, 'rgba(56, 189, 248, 0)');
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, w, h);
+        ctx.restore();
+      }
+    }
 
     // 2. Present via active hardware backend (WebGPU -> WebGL2 -> Canvas2D)
     const grade = primaryColorLayer || {

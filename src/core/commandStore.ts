@@ -49,6 +49,30 @@ import {
   trimRange,
   zeroTime,
 } from './rationalTime';
+import {
+  SLIDESHOW_THEMES,
+  SlideshowConfig,
+  buildSlideshowClipForSlide,
+  buildSlideshowTransition,
+  computeSlideDurationsFrames,
+} from './slideshow';
+import {
+  PresetBlendMode,
+  PresetDefinition,
+  PresetEffectParams,
+  PresetStackItem,
+  RichTransitionType,
+  ShortcutProfileId,
+  createPresetStackItemFromDef,
+} from './presetRegistry';
+
+export interface ClipAttributeSnapshot {
+  sourceClipName: string;
+  presetStack: PresetStackItem[];
+  color?: ClipColorGrade;
+  transform?: ClipTransform;
+  audio?: ClipAudioSettings;
+}
 
 export type EditCommand =
   | { type: 'SPLIT_CLIP'; trackId: string; clipId: string; splitFrame: number }
@@ -242,6 +266,91 @@ export type EditCommand =
         masterVolume?: number;
         masterMuted?: boolean;
       };
+    }
+  | {
+      type: 'APPLY_SLIDESHOW';
+      config: SlideshowConfig;
+    }
+  | {
+      type: 'RESET_SLIDE_TO_THEME';
+      clipId: string;
+    }
+  | {
+      type: 'IMPORT_SRT_CAPTIONS';
+      segments: TranscriptSegment[];
+    }
+  | {
+      type: 'ADD_PRESET_TO_STACK';
+      clipId: string;
+      preset: PresetDefinition;
+    }
+  | {
+      type: 'UPDATE_PRESET_STACK_ITEM';
+      clipId: string;
+      itemId: string;
+      patch: {
+        enabled?: boolean;
+        intensity?: number;
+        blendMode?: PresetBlendMode;
+        params?: Partial<PresetEffectParams>;
+      };
+    }
+  | {
+      type: 'REORDER_PRESET_STACK';
+      clipId: string;
+      fromIndex: number;
+      toIndex: number;
+    }
+  | {
+      type: 'REMOVE_PRESET_FROM_STACK';
+      clipId: string;
+      itemId: string;
+    }
+  | {
+      type: 'CLEAR_PRESET_STACK';
+      clipId: string;
+    }
+  | {
+      type: 'ADD_ADJUSTMENT_LAYER';
+      startFrame: number;
+      durationFrames: number;
+      name?: string;
+      initialPreset?: PresetDefinition;
+    }
+  | {
+      type: 'PASTE_CLIP_ATTRIBUTES';
+      targetClipId: string;
+      snapshot: ClipAttributeSnapshot;
+      includePresetStack?: boolean;
+      includeColor?: boolean;
+      includeTransform?: boolean;
+      includeAudio?: boolean;
+    }
+  | {
+      type: 'SAVE_CUSTOM_PRESET';
+      preset: PresetDefinition;
+    }
+  | {
+      type: 'DELETE_CUSTOM_PRESET';
+      presetId: string;
+    }
+  | {
+      type: 'IMPORT_PRESET_BUNDLE';
+      presets: PresetDefinition[];
+      shortcutProfile?: ShortcutProfileId;
+    }
+  | {
+      type: 'APPLY_TRANSITION_PRESET';
+      trackId: string;
+      afterClipId?: string;
+      transitionType: RichTransitionType;
+      name: string;
+      durationSec: number;
+      audioSweep?: boolean;
+    }
+  | {
+      type: 'SET_SHORTCUT_PROFILE';
+      profile: ShortcutProfileId;
     }
   | {
       type: 'REPLACE_TIMELINE';
@@ -943,17 +1052,20 @@ export function executeCommand(
         pro.textOverlay.text = cmd.textOverlayText;
       }
       pro.hasProEdits = true;
+      found.clip.metadata['ntkcutstudio.pro'] = pro;
       return { next, changed: true, label: `Pro Edit ${found.clip.name}` };
     }
 
     case 'UPDATE_SIMPLE_MACRO': {
-      // Strictly non-destructive: writes ONLY to `cutcraft.simple`, preserving `cutcraft.pro` intact!
+      // Strictly non-destructive: writes ONLY to `cutcraft.simple` / `ntkcutstudio.simple`, preserving Pro intact!
       const found = findClipById(next, cmd.clipId);
       if (!found) return { next: current, changed: false, label: 'Simple Macro' };
-      found.clip.metadata['cutcraft.simple'] = {
+      const updatedSimple = {
         ...found.clip.metadata['cutcraft.simple'],
         ...cmd.modifiers,
       };
+      found.clip.metadata['cutcraft.simple'] = updatedSimple;
+      found.clip.metadata['ntkcutstudio.simple'] = updatedSimple;
       return { next, changed: true, label: `Macro Adjust ${found.clip.name}` };
     }
 
@@ -961,9 +1073,11 @@ export function executeCommand(
       const found = findClipById(next, cmd.clipId);
       if (!found) return { next: current, changed: false, label: 'Reset Pro Edits' };
       const preservedText = found.clip.metadata['cutcraft.pro'].textOverlay;
-      found.clip.metadata['cutcraft.pro'] = defaultProMetadata(
+      const freshPro = defaultProMetadata(
         preservedText ? { textOverlay: preservedText } : undefined
       );
+      found.clip.metadata['cutcraft.pro'] = freshPro;
+      found.clip.metadata['ntkcutstudio.pro'] = freshPro;
       found.clip.effects = found.clip.effects.filter((e) => e.sourceMode !== 'pro');
       return { next, changed: true, label: `Reset Pro Edits on ${found.clip.name}` };
     }
@@ -1256,6 +1370,650 @@ export function executeCommand(
       if (cmd.patch.masterVolume !== undefined) settings.masterVolume = cmd.patch.masterVolume;
       if (cmd.patch.masterMuted !== undefined) settings.masterMuted = cmd.patch.masterMuted;
       return { next, changed: true, label: 'Update Project Settings' };
+    }
+
+    case 'APPLY_SLIDESHOW': {
+      const cfg: SlideshowConfig = JSON.parse(JSON.stringify(cmd.config));
+      if (!cfg.slides || cfg.slides.length === 0) {
+        return { next: current, changed: false, label: 'Apply Slideshow' };
+      }
+
+      const settings = next.metadata['cutcraft.settings'];
+      settings.aspectRatio = cfg.aspectRatio;
+      if (cfg.aspectRatio === '9:16') {
+        settings.width = 1080;
+        settings.height = 1920;
+      } else if (cfg.aspectRatio === '1:1') {
+        settings.width = 1080;
+        settings.height = 1080;
+      } else {
+        settings.width = 1920;
+        settings.height = 1080;
+      }
+
+      // Resolve selected music reference (if any) from mediaBin
+      const musicRef = cfg.musicMediaId
+        ? next.metadata['cutcraft.mediaBin'].find((m) => m.id === cfg.musicMediaId) || null
+        : null;
+      const musicDurFrames = musicRef ? musicRef.available_range.duration.value : null;
+
+      // Compute exact integer RationalTime slide durations
+      const durations = computeSlideDurationsFrames(cfg.slides, cfg, musicDurFrames, fps);
+      const totalSlideshowFrames = durations.reduce((acc, d) => acc + d, 0);
+
+      // Locate V1 (primary slides), V2 (titles/captions), and A1 (music track)
+      const v1 =
+        tracks.find((t) => t.kind === 'Video' && t.metadata['cutcraft.track'].code === 'V1') ||
+        tracks.find((t) => t.kind === 'Video');
+      const v2 = tracks.find((t) => t.kind === 'Video' && t.id !== v1?.id);
+      const a1 =
+        tracks.find((t) => t.kind === 'Audio' && t.metadata['cutcraft.track'].code === 'A1') ||
+        tracks.find((t) => t.kind === 'Audio');
+
+      if (!v1 || v1.metadata['cutcraft.track'].locked) {
+        return { next: current, changed: false, label: 'Apply Slideshow' };
+      }
+
+      // Index existing V1 clips by ID so any Pro-edited slide is preserved with ZERO data loss
+      const existingById = new Map<string, OtioClip>();
+      for (const child of v1.children) {
+        if (child.OTIO_SCHEMA === 'Clip.2') {
+          existingById.set(child.id, child);
+        }
+      }
+
+      const rebuiltV1: OtioTrack['children'] = [];
+      let cursorFrame = 0;
+      const slideStarts: number[] = [];
+
+      for (let i = 0; i < cfg.slides.length; i++) {
+        const slide = cfg.slides[i];
+        const durFrames = durations[i];
+        const existingClip = existingById.get(slide.clipId) || null;
+        const clip = buildSlideshowClipForSlide(slide, i, durFrames, cfg, fps, existingClip, false);
+        rebuiltV1.push(clip);
+        slideStarts.push(cursorFrame);
+        cursorFrame += durFrames;
+
+        if (i < cfg.slides.length - 1) {
+          rebuiltV1.push(buildSlideshowTransition(i, cfg, fps, Math.min(durFrames, durations[i + 1])));
+        }
+      }
+      v1.children = rebuiltV1;
+      normalizeTrackGaps(v1, fps);
+
+      // Build optional cohesive theme Title Card + slide captions on V2
+      if (v2 && !v2.metadata['cutcraft.track'].locked) {
+        const theme = SLIDESHOW_THEMES[cfg.themeId] || SLIDESHOW_THEMES['travel-story'];
+        // Preserve any slideshow title manually edited in Pro Mode; clear unrelated starter overlays
+        v2.children = v2.children.filter(
+          (c) =>
+            c.OTIO_SCHEMA === 'Clip.2' &&
+            Boolean(c.metadata['ntkcutstudio.slideshow']) &&
+            c.metadata['cutcraft.pro'].hasProEdits
+        );
+        normalizeTrackGaps(v2, fps);
+
+        if (cfg.includeTitleCards) {
+          const titleItems: Array<{ start: number; dur: number; text: string; id: string }> = [];
+          if (cfg.titleText.trim()) {
+            const firstDur = Math.min(durations[0] || fps * 3, fps * 4);
+            titleItems.push({
+              id: 'slide-title-opening',
+              start: 0,
+              dur: Math.max(20, firstDur),
+              text: cfg.titleText.trim(),
+            });
+          }
+          for (let i = 0; i < cfg.slides.length; i++) {
+            const cap = cfg.slides[i].caption?.trim();
+            if (cap && !(i === 0 && cfg.titleText.trim())) {
+              titleItems.push({
+                id: `slide-caption-${cfg.slides[i].id}`,
+                start: slideStarts[i],
+                dur: Math.max(20, Math.min(durations[i], fps * 4)),
+                text: cap,
+              });
+            }
+          }
+
+          for (const item of titleItems) {
+            const titleMedia: MediaReference = {
+              OTIO_SCHEMA: 'GeneratorReference.1',
+              id: `${item.id}-ref`,
+              name: item.text.slice(0, 24),
+              target_url: 'generator://slideshow-title',
+              available_range: timeRange(zeroTime(fps), rationalTime(item.dur, fps)),
+              media_kind: 'text',
+              width: settings.width,
+              height: settings.height,
+              fps,
+              binFolder: 'Graphics',
+              metadata: {},
+            };
+            const proMeta = defaultProMetadata({
+              textOverlay: {
+                text: item.text,
+                fontSize: theme.titleFontSize,
+                color: theme.titleColor,
+                backgroundColor: theme.titleBg,
+                positionY: 0.82,
+                fontWeight: 700,
+              },
+            });
+            const simpleMeta = defaultSimpleModifiers();
+            const titleClip: OtioClip = {
+              OTIO_SCHEMA: 'Clip.2',
+              id: item.id,
+              name: item.text,
+              media_reference: titleMedia,
+              source_range: timeRange(zeroTime(fps), rationalTime(item.dur, fps)),
+              effects: [],
+              markers: [],
+              enabled: true,
+              metadata: {
+                'cutcraft.pro': proMeta,
+                'cutcraft.simple': simpleMeta,
+                'cutcraft.sync': { role: 'overlay' },
+                'cutcraft.colorTag': 'amber',
+                'ntkcutstudio.pro': proMeta,
+                'ntkcutstudio.simple': simpleMeta,
+                'ntkcutstudio.slideshow': {
+                  slideId: item.id,
+                  themeId: cfg.themeId,
+                  collageLayout: 'single',
+                  framingMode: cfg.framingMode,
+                },
+              },
+            };
+            insertClipAtFrame(v2, titleClip, item.start, fps);
+          }
+        }
+      }
+
+      // Attach slideshow music track on A1 with optional auto-fade-out volume keyframes
+      if (a1 && !a1.metadata['cutcraft.track'].locked) {
+        if (musicRef) {
+          const musicDur = Math.max(15, Math.min(totalSlideshowFrames, musicRef.available_range.duration.value));
+          const fadeFrames = Math.min(Math.round(fps * 2), Math.floor(musicDur / 3));
+          const volumeKeyframes: Keyframe[] = cfg.autoFadeOutMusic
+            ? [
+                {
+                  id: 'music-fade-start',
+                  time: rationalTime(Math.max(0, musicDur - fadeFrames), fps),
+                  value: 0.85,
+                  easing: 'ease-out',
+                },
+                {
+                  id: 'music-fade-end',
+                  time: rationalTime(musicDur, fps),
+                  value: 0.0,
+                  easing: 'ease-out',
+                },
+              ]
+            : [];
+
+          const musicPro = defaultProMetadata({
+            audio: {
+              volume: 0.85,
+              pan: 0,
+              highPassHz: 40,
+              noiseReduction: 0,
+              eqLowDb: 0,
+              eqMidDb: 0,
+              eqHighDb: 0,
+              compressorThresholdDb: -16,
+              compressorRatio: 2.0,
+              autoDuck: false,
+              routingBus: 'Music',
+            },
+            keyframes: volumeKeyframes.length > 0 ? { volume: volumeKeyframes } : {},
+          });
+          const musicSimple = defaultSimpleModifiers();
+          const musicClip: OtioClip = {
+            OTIO_SCHEMA: 'Clip.2',
+            id: 'slideshow-music-01',
+            name: musicRef.name,
+            media_reference: musicRef,
+            source_range: timeRange(zeroTime(fps), rationalTime(musicDur, fps)),
+            effects: [],
+            markers: [],
+            enabled: true,
+            metadata: {
+              'cutcraft.pro': musicPro,
+              'cutcraft.simple': musicSimple,
+              'cutcraft.sync': { role: 'music' },
+              'cutcraft.colorTag': 'blue',
+              'ntkcutstudio.pro': musicPro,
+              'ntkcutstudio.simple': musicSimple,
+              'ntkcutstudio.slideshow': {
+                slideId: 'music',
+                themeId: cfg.themeId,
+                collageLayout: 'single',
+                framingMode: cfg.framingMode,
+              },
+            },
+          };
+          a1.children = [musicClip];
+        } else {
+          // Silence chosen: remove slideshow-generated music clip while preserving manual audio
+          a1.children = a1.children.filter(
+            (c) => !(c.OTIO_SCHEMA === 'Clip.2' && c.id === 'slideshow-music-01')
+          );
+        }
+      }
+
+      // Persist canonical slideshow state under ntkcutstudio.slideshow
+      cfg.enabled = true;
+      next.metadata['ntkcutstudio.slideshow'] = cfg;
+      return {
+        next,
+        changed: true,
+        label: `Apply Slideshow (${SLIDESHOW_THEMES[cfg.themeId].name})`,
+      };
+    }
+
+    case 'RESET_SLIDE_TO_THEME': {
+      const found = findClipById(next, cmd.clipId);
+      if (!found) return { next: current, changed: false, label: 'Reset Slide to Theme' };
+      const cfg = next.metadata['ntkcutstudio.slideshow'] as SlideshowConfig | undefined;
+      if (!cfg) {
+        // Fallback to standard Pro reset if no slideshow config exists
+        const freshPro = defaultProMetadata();
+        found.clip.metadata['cutcraft.pro'] = freshPro;
+        found.clip.metadata['ntkcutstudio.pro'] = freshPro;
+        return { next, changed: true, label: `Reset ${found.clip.name}` };
+      }
+
+      const slideIdx = cfg.slides.findIndex((s) => s.clipId === cmd.clipId);
+      const slide = slideIdx >= 0 ? cfg.slides[slideIdx] : null;
+      if (!slide) {
+        const freshPro = defaultProMetadata();
+        found.clip.metadata['cutcraft.pro'] = freshPro;
+        found.clip.metadata['ntkcutstudio.pro'] = freshPro;
+        return { next, changed: true, label: `Reset ${found.clip.name}` };
+      }
+
+      const rebuilt = buildSlideshowClipForSlide(
+        slide,
+        slideIdx,
+        found.clip.source_range.duration.value,
+        cfg,
+        fps,
+        found.clip,
+        true
+      );
+      found.track.children[found.index] = rebuilt;
+      return { next, changed: true, label: `Reset Slide "${found.clip.name}" to Theme` };
+    }
+
+    case 'IMPORT_SRT_CAPTIONS': {
+      next.metadata['cutcraft.transcript'] = cmd.segments;
+      let overlayTrack = tracks.find(
+        (t) => t.kind === 'Video' && t.metadata['cutcraft.track'].code === 'V2'
+      );
+      if (!overlayTrack) {
+        overlayTrack = tracks.find((t) => t.kind === 'Video');
+      }
+      if (overlayTrack && !overlayTrack.metadata['cutcraft.track'].locked) {
+        overlayTrack.children = overlayTrack.children.filter(
+          (c) => !(c.OTIO_SCHEMA === 'Clip.2' && c.metadata['cutcraft.sync']?.role === 'caption')
+        );
+        normalizeTrackGaps(overlayTrack, fps);
+
+        for (const seg of cmd.segments) {
+          const dur = Math.max(10, seg.end.value - seg.start.value);
+          const capMedia: MediaReference = {
+            OTIO_SCHEMA: 'GeneratorReference.1',
+            id: nextId('srt-ref'),
+            name: seg.text.slice(0, 24),
+            target_url: 'generator://srt-caption',
+            available_range: timeRange(zeroTime(fps), rationalTime(dur, fps)),
+            media_kind: 'text',
+            width: next.metadata['cutcraft.settings'].width,
+            height: next.metadata['cutcraft.settings'].height,
+            fps,
+            binFolder: 'AI_Assets',
+            metadata: {},
+          };
+          const proMeta = defaultProMetadata({
+            textOverlay: {
+              text: seg.text,
+              fontSize: 38,
+              color: '#ffffff',
+              backgroundColor: 'rgba(15, 17, 23, 0.78)',
+              positionY: 0.84,
+              fontWeight: 600,
+            },
+          });
+          const simpleMeta = defaultSimpleModifiers();
+          const capClip: OtioClip = {
+            OTIO_SCHEMA: 'Clip.2',
+            id: nextId('srt-cap'),
+            name: seg.text,
+            media_reference: capMedia,
+            source_range: timeRange(zeroTime(fps), rationalTime(dur, fps)),
+            effects: [],
+            markers: [],
+            enabled: true,
+            metadata: {
+              'cutcraft.pro': proMeta,
+              'cutcraft.simple': simpleMeta,
+              'cutcraft.sync': { role: 'caption' },
+              'cutcraft.colorTag': 'amber',
+              'ntkcutstudio.pro': proMeta,
+              'ntkcutstudio.simple': simpleMeta,
+            },
+          };
+          insertClipAtFrame(overlayTrack, capClip, seg.start.value, fps);
+        }
+      }
+      return { next, changed: true, label: `Import ${cmd.segments.length} SRT Captions` };
+    }
+
+    case 'ADD_PRESET_TO_STACK': {
+      const found = findClipById(next, cmd.clipId);
+      if (!found || found.track.metadata['cutcraft.track'].locked) {
+        return { next: current, changed: false, label: 'Add Preset' };
+      }
+      const existing = found.clip.metadata['ntkcutstudio.presetStack'] || [];
+      const itemsToAdd: PresetStackItem[] =
+        cmd.preset.bundledStack && cmd.preset.bundledStack.length > 0
+          ? cmd.preset.bundledStack.map((item) => ({
+              ...JSON.parse(JSON.stringify(item)),
+              id: nextId('pstk'),
+            }))
+          : [createPresetStackItemFromDef(cmd.preset, nextId('s'))];
+
+      found.clip.metadata['ntkcutstudio.presetStack'] = [...existing, ...itemsToAdd];
+      found.clip.metadata['cutcraft.pro'].hasProEdits = true;
+      found.clip.metadata['ntkcutstudio.pro'] = found.clip.metadata['cutcraft.pro'];
+
+      // Also apply text preset styling directly if this clip is a text/caption overlay
+      if (cmd.preset.category === 'text' && found.clip.metadata['cutcraft.pro'].textOverlay) {
+        const to = found.clip.metadata['cutcraft.pro'].textOverlay;
+        if (cmd.preset.params.textFontSize) to.fontSize = cmd.preset.params.textFontSize;
+        if (cmd.preset.params.textColor) to.color = cmd.preset.params.textColor;
+        if (cmd.preset.params.textBgColor) to.backgroundColor = cmd.preset.params.textBgColor;
+        if (cmd.preset.params.textPositionY) to.positionY = cmd.preset.params.textPositionY;
+      }
+
+      return {
+        next,
+        changed: true,
+        label: `Stack Preset: ${cmd.preset.name}`,
+      };
+    }
+
+    case 'UPDATE_PRESET_STACK_ITEM': {
+      const found = findClipById(next, cmd.clipId);
+      if (!found || found.track.metadata['cutcraft.track'].locked) {
+        return { next: current, changed: false, label: 'Update Preset Layer' };
+      }
+      const stack = found.clip.metadata['ntkcutstudio.presetStack'] || [];
+      const item = stack.find((s) => s.id === cmd.itemId);
+      if (!item) return { next: current, changed: false, label: 'Update Preset Layer' };
+
+      if (cmd.patch.enabled !== undefined) item.enabled = cmd.patch.enabled;
+      if (cmd.patch.intensity !== undefined) {
+        item.intensity = Math.max(0, Math.min(100, Math.round(cmd.patch.intensity)));
+      }
+      if (cmd.patch.blendMode !== undefined) item.blendMode = cmd.patch.blendMode;
+      if (cmd.patch.params) {
+        item.params = { ...item.params, ...cmd.patch.params };
+      }
+      found.clip.metadata['cutcraft.pro'].hasProEdits = true;
+      found.clip.metadata['ntkcutstudio.pro'] = found.clip.metadata['cutcraft.pro'];
+      return { next, changed: true, label: `Adjust Preset: ${item.name}` };
+    }
+
+    case 'REORDER_PRESET_STACK': {
+      const found = findClipById(next, cmd.clipId);
+      if (!found || found.track.metadata['cutcraft.track'].locked) {
+        return { next: current, changed: false, label: 'Reorder Preset Stack' };
+      }
+      const stack = found.clip.metadata['ntkcutstudio.presetStack'] || [];
+      if (
+        cmd.fromIndex < 0 ||
+        cmd.toIndex < 0 ||
+        cmd.fromIndex >= stack.length ||
+        cmd.toIndex >= stack.length ||
+        cmd.fromIndex === cmd.toIndex
+      ) {
+        return { next: current, changed: false, label: 'Reorder Preset Stack' };
+      }
+      const [moved] = stack.splice(cmd.fromIndex, 1);
+      stack.splice(cmd.toIndex, 0, moved);
+      found.clip.metadata['ntkcutstudio.presetStack'] = stack;
+      return { next, changed: true, label: `Reorder Preset: ${moved.name}` };
+    }
+
+    case 'REMOVE_PRESET_FROM_STACK': {
+      const found = findClipById(next, cmd.clipId);
+      if (!found || found.track.metadata['cutcraft.track'].locked) {
+        return { next: current, changed: false, label: 'Remove Preset' };
+      }
+      const stack = found.clip.metadata['ntkcutstudio.presetStack'] || [];
+      const nextStack = stack.filter((s) => s.id !== cmd.itemId);
+      if (nextStack.length === stack.length) {
+        return { next: current, changed: false, label: 'Remove Preset' };
+      }
+      found.clip.metadata['ntkcutstudio.presetStack'] = nextStack;
+      return { next, changed: true, label: 'Remove Preset Layer' };
+    }
+
+    case 'CLEAR_PRESET_STACK': {
+      const found = findClipById(next, cmd.clipId);
+      if (!found || found.track.metadata['cutcraft.track'].locked) {
+        return { next: current, changed: false, label: 'Clear Preset Stack' };
+      }
+      found.clip.metadata['ntkcutstudio.presetStack'] = [];
+      return { next, changed: true, label: `Clear Presets on ${found.clip.name}` };
+    }
+
+    case 'ADD_ADJUSTMENT_LAYER': {
+      const v2 =
+        tracks.find((t) => t.kind === 'Video' && t.metadata['cutcraft.track'].code === 'V2') ||
+        tracks.find((t) => t.kind === 'Video');
+      if (!v2 || v2.metadata['cutcraft.track'].locked) {
+        return { next: current, changed: false, label: 'Add Adjustment Layer' };
+      }
+      const dur = Math.max(15, Math.round(cmd.durationFrames));
+      const adjId = nextId('adj');
+      const adjMedia: MediaReference = {
+        OTIO_SCHEMA: 'GeneratorReference.1',
+        id: `${adjId}-ref`,
+        name: cmd.name || 'Adjustment Layer',
+        target_url: 'generator://adjustment-layer',
+        available_range: timeRange(zeroTime(fps), rationalTime(dur, fps)),
+        media_kind: 'generator',
+        width: next.metadata['cutcraft.settings'].width,
+        height: next.metadata['cutcraft.settings'].height,
+        fps,
+        binFolder: 'Graphics',
+        metadata: {},
+      };
+      const proMeta = defaultProMetadata({ hasProEdits: true });
+      const simpleMeta = defaultSimpleModifiers();
+      const initialStack: PresetStackItem[] = cmd.initialPreset
+        ? [createPresetStackItemFromDef(cmd.initialPreset, nextId('s'))]
+        : [];
+      const adjClip: OtioClip = {
+        OTIO_SCHEMA: 'Clip.2',
+        id: adjId,
+        name: cmd.name || (cmd.initialPreset ? `Adj: ${cmd.initialPreset.name}` : 'Adjustment Layer'),
+        media_reference: adjMedia,
+        source_range: timeRange(zeroTime(fps), rationalTime(dur, fps)),
+        effects: [],
+        markers: [],
+        enabled: true,
+        metadata: {
+          'cutcraft.pro': proMeta,
+          'cutcraft.simple': simpleMeta,
+          'cutcraft.sync': { role: 'overlay' },
+          'cutcraft.colorTag': 'purple',
+          'ntkcutstudio.pro': proMeta,
+          'ntkcutstudio.simple': simpleMeta,
+          'ntkcutstudio.isAdjustmentLayer': true,
+          'ntkcutstudio.presetStack': initialStack,
+        },
+      };
+      insertClipAtFrame(v2, adjClip, Math.max(0, Math.round(cmd.startFrame)), fps);
+      return { next, changed: true, label: `Add ${adjClip.name}` };
+    }
+
+    case 'PASTE_CLIP_ATTRIBUTES': {
+      const found = findClipById(next, cmd.targetClipId);
+      if (!found || found.track.metadata['cutcraft.track'].locked) {
+        return { next: current, changed: false, label: 'Paste Attributes' };
+      }
+      const includeStack = cmd.includePresetStack ?? true;
+      const includeColor = cmd.includeColor ?? true;
+      const includeTransform = cmd.includeTransform ?? false;
+      const includeAudio = cmd.includeAudio ?? true;
+
+      if (includeStack) {
+        found.clip.metadata['ntkcutstudio.presetStack'] = cmd.snapshot.presetStack.map((item) => ({
+          ...JSON.parse(JSON.stringify(item)),
+          id: nextId('pstk'),
+        }));
+      }
+      if (includeColor && cmd.snapshot.color) {
+        found.clip.metadata['cutcraft.pro'].color = { ...cmd.snapshot.color };
+      }
+      if (includeTransform && cmd.snapshot.transform) {
+        found.clip.metadata['cutcraft.pro'].transform = { ...cmd.snapshot.transform };
+      }
+      if (includeAudio && cmd.snapshot.audio) {
+        found.clip.metadata['cutcraft.pro'].audio = { ...cmd.snapshot.audio };
+      }
+      found.clip.metadata['cutcraft.pro'].hasProEdits = true;
+      found.clip.metadata['ntkcutstudio.pro'] = found.clip.metadata['cutcraft.pro'];
+      return {
+        next,
+        changed: true,
+        label: `Paste Attributes onto ${found.clip.name}`,
+      };
+    }
+
+    case 'SAVE_CUSTOM_PRESET': {
+      const existing = next.metadata['ntkcutstudio.customPresets'] || [];
+      const filtered = existing.filter((p) => p.id !== cmd.preset.id);
+      next.metadata['ntkcutstudio.customPresets'] = [
+        { ...JSON.parse(JSON.stringify(cmd.preset)), isUserCustom: true },
+        ...filtered,
+      ];
+      return { next, changed: true, label: `Save Custom Preset: ${cmd.preset.name}` };
+    }
+
+    case 'DELETE_CUSTOM_PRESET': {
+      const existing = next.metadata['ntkcutstudio.customPresets'] || [];
+      const filtered = existing.filter((p) => p.id !== cmd.presetId);
+      if (filtered.length === existing.length) {
+        return { next: current, changed: false, label: 'Delete Custom Preset' };
+      }
+      next.metadata['ntkcutstudio.customPresets'] = filtered;
+      return { next, changed: true, label: 'Delete Custom Preset' };
+    }
+
+    case 'IMPORT_PRESET_BUNDLE': {
+      const existing = next.metadata['ntkcutstudio.customPresets'] || [];
+      const byId = new Map<string, PresetDefinition>();
+      for (const p of existing) byId.set(p.id, p);
+      for (const p of cmd.presets) {
+        byId.set(p.id, { ...JSON.parse(JSON.stringify(p)), isUserCustom: true });
+      }
+      next.metadata['ntkcutstudio.customPresets'] = Array.from(byId.values());
+      if (cmd.shortcutProfile) {
+        next.metadata['ntkcutstudio.shortcutProfile'] = cmd.shortcutProfile;
+      }
+      return {
+        next,
+        changed: true,
+        label: `Import ${cmd.presets.length} Custom Preset${cmd.presets.length === 1 ? '' : 's'}`,
+      };
+    }
+
+    case 'APPLY_TRANSITION_PRESET': {
+      const track =
+        getTrack(cmd.trackId) ||
+        tracks.find((t) => t.kind === 'Video' && t.metadata['cutcraft.track'].code === 'V1') ||
+        tracks.find((t) => t.kind === 'Video');
+      if (!track || track.metadata['cutcraft.track'].locked) {
+        return { next: current, changed: false, label: 'Apply Transition' };
+      }
+
+      // Locate target cut point after afterClipId, or automatically pick the first valid adjacent clip cut
+      let targetIdx = cmd.afterClipId
+        ? track.children.findIndex(
+            (c) => c.OTIO_SCHEMA === 'Clip.2' && c.id === cmd.afterClipId
+          )
+        : -1;
+
+      // Ensure there is an incoming clip after targetIdx (skip existing transition if present)
+      const findNextClipIndex = (idx: number) => {
+        for (let i = idx + 1; i < track.children.length; i++) {
+          if (track.children[i].OTIO_SCHEMA === 'Clip.2') return i;
+          if (track.children[i].OTIO_SCHEMA === 'Gap.1') return -1;
+        }
+        return -1;
+      };
+
+      if (targetIdx < 0 || findNextClipIndex(targetIdx) < 0) {
+        targetIdx = -1;
+        for (let i = 0; i < track.children.length - 1; i++) {
+          if (track.children[i].OTIO_SCHEMA === 'Clip.2' && findNextClipIndex(i) >= 0) {
+            targetIdx = i;
+            break;
+          }
+        }
+      }
+
+      if (targetIdx < 0) {
+        return { next: current, changed: false, label: 'Apply Transition' };
+      }
+
+      const leftClip = track.children[targetIdx] as OtioClip;
+      const rightIdx = findNextClipIndex(targetIdx);
+      const rightClip = track.children[rightIdx] as OtioClip;
+
+      // Auto-fit transition duration safely so it never exceeds 40% of either adjacent clip
+      const desiredFrames = Math.max(8, Math.round(cmd.durationSec * fps));
+      const maxAllowed = Math.max(
+        8,
+        Math.floor(
+          Math.min(
+            leftClip.source_range.duration.value,
+            rightClip.source_range.duration.value
+          ) * 0.4
+        )
+      );
+      const fittedFrames = Math.min(desiredFrames, maxAllowed);
+      const half = Math.max(4, Math.floor(fittedFrames / 2));
+
+      const tr: OtioTransition = {
+        OTIO_SCHEMA: 'Transition.1',
+        id: nextId('tr'),
+        name: cmd.name,
+        transition_type: cmd.transitionType,
+        in_offset: rationalTime(half, fps),
+        out_offset: rationalTime(fittedFrames - half, fps),
+        metadata: {
+          audioSweep: Boolean(cmd.audioSweep),
+        },
+      };
+
+      if (track.children[targetIdx + 1]?.OTIO_SCHEMA === 'Transition.1') {
+        track.children[targetIdx + 1] = tr;
+      } else {
+        track.children.splice(targetIdx + 1, 0, tr);
+      }
+      return { next, changed: true, label: `Apply Transition: ${cmd.name}` };
+    }
+
+    case 'SET_SHORTCUT_PROFILE': {
+      next.metadata['ntkcutstudio.shortcutProfile'] = cmd.profile;
+      return { next, changed: true, label: `Switch Shortcuts: ${cmd.profile}` };
     }
   }
 }

@@ -1,11 +1,18 @@
 import React, { useState } from 'react';
-import { Code2, Cpu, Download, FileJson, Upload, X } from 'lucide-react';
-import { OtioTimeline, deserializeOTIO, serializeOTIO } from '../core/otioSchema';
+import { Captions, Code2, Cpu, Download, FileJson, Upload, X } from 'lucide-react';
+import {
+  OtioTimeline,
+  TranscriptSegment,
+  deserializeOTIO,
+  serializeOTIO,
+} from '../core/otioSchema';
+import { parseSRT, serializeSRT } from '../core/srt';
 
 interface OtioNativeModalProps {
   timeline: OtioTimeline;
   storageBackend: 'opfs' | 'indexeddb';
   onImportTimeline: (tl: OtioTimeline) => void;
+  onImportSrt: (segments: TranscriptSegment[]) => void;
   onClose: () => void;
 }
 
@@ -24,13 +31,16 @@ export const OtioNativeModal: React.FC<OtioNativeModalProps> = ({
   timeline,
   storageBackend,
   onImportTimeline,
+  onImportSrt,
   onClose,
 }) => {
-  const [tab, setTab] = useState<'otio' | 'native'>('otio');
+  const [tab, setTab] = useState<'otio' | 'srt' | 'native'>('otio');
   const [importError, setImportError] = useState<string | null>(null);
   const [importSuccess, setImportSuccess] = useState<string | null>(null);
 
   const otioJson = serializeOTIO(timeline);
+  const fps = timeline.metadata['cutcraft.settings'].fps;
+  const srtText = serializeSRT(timeline.metadata['cutcraft.transcript']);
 
   const handleDownloadOtio = () => {
     const blob = new Blob([otioJson], { type: 'application/json' });
@@ -38,6 +48,18 @@ export const OtioNativeModal: React.FC<OtioNativeModalProps> = ({
     const a = document.createElement('a');
     a.href = url;
     a.download = `${timeline.name.replace(/[^a-zA-Z0-9_-]/g, '_')}.otio`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const handleDownloadSrt = () => {
+    const blob = new Blob([srtText || '1\n00:00:00,000 --> 00:00:03,000\nNo captions yet.\n'], {
+      type: 'text/plain;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${timeline.name.replace(/[^a-zA-Z0-9_-]/g, '_')}.srt`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
@@ -57,6 +79,25 @@ export const OtioNativeModal: React.FC<OtioNativeModalProps> = ({
     }
   };
 
+  const handleSrtUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    setImportError(null);
+    setImportSuccess(null);
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const segments = parseSRT(text, fps);
+      if (segments.length === 0) {
+        setImportError('No valid subtitle cues found in the selected .srt file.');
+        return;
+      }
+      onImportSrt(segments);
+      setImportSuccess(`Imported ${segments.length} synced subtitle cues from ${file.name}.`);
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : 'Failed to parse .srt subtitle file.');
+    }
+  };
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
       <div
@@ -69,7 +110,7 @@ export const OtioNativeModal: React.FC<OtioNativeModalProps> = ({
           <div className="flex items-center gap-2">
             <FileJson className="w-4 h-4 text-blue-400" />
             <h2 id="otio-modal-title" className="text-sm font-semibold text-white">
-              OpenTimelineIO & Native Antigravity Handoff
+              OpenTimelineIO, Subtitles (.srt) &amp; Native Handoff
             </h2>
           </div>
           <button
@@ -92,7 +133,19 @@ export const OtioNativeModal: React.FC<OtioNativeModalProps> = ({
                 : 'border-transparent text-[#8e98ad] hover:text-white'
             }`}
           >
-            OpenTimelineIO (.otio JSON)
+            OpenTimelineIO (.otio)
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('srt')}
+            className={`px-3 py-2 text-xs font-medium border-b-2 transition-colors inline-flex items-center gap-1.5 ${
+              tab === 'srt'
+                ? 'border-blue-500 text-white'
+                : 'border-transparent text-[#8e98ad] hover:text-white'
+            }`}
+          >
+            <Captions className="w-3.5 h-3.5" />
+            <span>Subtitles (.srt)</span>
           </button>
           <button
             type="button"
@@ -103,7 +156,7 @@ export const OtioNativeModal: React.FC<OtioNativeModalProps> = ({
                 : 'border-transparent text-[#8e98ad] hover:text-white'
             }`}
           >
-            Rust + wgpu Native Handoff (/native-antigravity)
+            Rust + wgpu Native Handoff
           </button>
         </div>
 
@@ -150,6 +203,49 @@ export const OtioNativeModal: React.FC<OtioNativeModalProps> = ({
               <pre className="rounded-lg border border-[#262c3a] bg-[#0e1016] p-3 text-[11px] font-mono-tabular text-[#b8c4db] overflow-auto max-h-[340px]">
                 {otioJson.slice(0, 6500)}
                 {otioJson.length > 6500 ? '\n... (truncated preview — export .otio for complete JSON)' : ''}
+              </pre>
+            </>
+          ) : tab === 'srt' ? (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs text-[#9ba4b8]">
+                  SubRip (.srt) synced at <span className="font-mono-tabular text-blue-300">{fps} fps</span> · {timeline.metadata['cutcraft.transcript'].length} cues
+                </div>
+                <div className="flex items-center gap-2">
+                  <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#32394a] bg-[#212633] hover:bg-[#2b3142] text-xs font-medium text-[#e0e4ee] cursor-pointer transition-colors">
+                    <Upload className="w-3.5 h-3.5 text-blue-400" />
+                    <span>Import .srt</span>
+                    <input
+                      type="file"
+                      accept=".srt,text/plain"
+                      onChange={handleSrtUpload}
+                      className="hidden"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    onClick={handleDownloadSrt}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white transition-colors"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Export .srt</span>
+                  </button>
+                </div>
+              </div>
+
+              {importError && (
+                <div className="rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-200">
+                  {importError}
+                </div>
+              )}
+              {importSuccess && (
+                <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200">
+                  {importSuccess}
+                </div>
+              )}
+
+              <pre className="rounded-lg border border-[#262c3a] bg-[#0e1016] p-3 text-[11px] font-mono-tabular text-[#b8c4db] overflow-auto max-h-[340px]">
+                {srtText || 'No captions on timeline yet. Use Auto-Captions or Import .srt to add subtitles.'}
               </pre>
             </>
           ) : (

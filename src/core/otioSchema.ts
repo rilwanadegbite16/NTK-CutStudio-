@@ -12,6 +12,14 @@ import {
   timeRange,
   zeroTime,
 } from './rationalTime';
+import {
+  EvaluatedPresetStackOutput,
+  PresetDefinition,
+  PresetStackItem,
+  RichTransitionType,
+  ShortcutProfileId,
+  evaluatePresetStack,
+} from './presetRegistry';
 
 export type TrackKind = 'Video' | 'Audio';
 export type AspectRatioPreset = '16:9' | '9:16' | '1:1';
@@ -166,6 +174,20 @@ export interface OtioClip {
     'cutcraft.simple': SimpleClipModifiers;
     'cutcraft.sync'?: SyncLinkMetadata;
     'cutcraft.colorTag'?: string;
+    'ntkcutstudio.pro'?: ProClipMetadata;
+    'ntkcutstudio.simple'?: SimpleClipModifiers;
+    /** Composable ordered multi-preset stack (LUT + grain + motion + audio + vignette, etc.) */
+    'ntkcutstudio.presetStack'?: PresetStackItem[];
+    /** True when this clip acts as a timeline Adjustment Layer applying its presetStack to tracks beneath */
+    'ntkcutstudio.isAdjustmentLayer'?: boolean;
+    'ntkcutstudio.slideshow'?: {
+      slideId: string;
+      themeId: string;
+      collageLayout: 'single' | 'grid-2up' | 'grid-3up' | 'grid-4up';
+      collageMedia?: MediaReference[];
+      framingMode: 'blur-fill' | 'smart-crop' | 'fit-bars';
+      kenBurnsPreset?: string;
+    };
     [key: string]: unknown;
   };
 }
@@ -184,7 +206,7 @@ export interface OtioTransition {
   OTIO_SCHEMA: 'Transition.1';
   id: string;
   name: string;
-  transition_type: 'SMPTE_Dissolve' | 'Dip_To_Black' | 'Wipe_Left' | 'Audio_Crossfade';
+  transition_type: RichTransitionType;
   in_offset: RationalTime;
   out_offset: RationalTime;
   metadata: Record<string, unknown>;
@@ -265,6 +287,8 @@ export interface OtioTimeline {
     'cutcraft.transcript': TranscriptSegment[];
     'cutcraft.markers': OtioMarker[];
     'cutcraft.version': string;
+    'ntkcutstudio.customPresets'?: PresetDefinition[];
+    'ntkcutstudio.shortcutProfile'?: ShortcutProfileId;
     [key: string]: unknown;
   };
 }
@@ -394,29 +418,54 @@ export interface EffectiveClipParams {
   speed: number;
   autoDuck: boolean;
   stylePreset: string | null;
+  presetFx: EvaluatedPresetStackOutput;
 }
 
 /**
- * Merge canonical Pro parameters + keyframe curves + non-destructive Simple modifiers.
+ * Merge canonical Pro parameters + keyframe curves + non-destructive Simple modifiers
+ * + ordered Clip Preset Stack + any active Adjustment Layer Preset Stack above it.
  * Guarantees Simple Mode edits never destroy Pro keyframes or settings.
  */
 export function computeEffectiveClipParams(
   clip: OtioClip,
-  localFrame = 0
+  localFrame = 0,
+  adjustmentStack: PresetStackItem[] = []
 ): EffectiveClipParams {
   const pro = clip.metadata['cutcraft.pro'];
   const simple = clip.metadata['cutcraft.simple'];
   const kf = pro.keyframes || {};
 
+  const clipStack = clip.metadata['ntkcutstudio.presetStack'] || [];
+  const combinedStack =
+    adjustmentStack.length > 0 ? [...clipStack, ...adjustmentStack] : clipStack;
+  const presetFx = evaluatePresetStack(
+    combinedStack,
+    localFrame,
+    Math.max(1, clip.source_range.duration.value)
+  );
+
   const transform: ClipTransform = {
-    positionX: evaluateKeyframedValue(pro.transform.positionX, kf.positionX, localFrame),
-    positionY: evaluateKeyframedValue(pro.transform.positionY, kf.positionY, localFrame),
-    scaleX: evaluateKeyframedValue(pro.transform.scaleX, kf.scaleX, localFrame),
-    scaleY: evaluateKeyframedValue(pro.transform.scaleY, kf.scaleY, localFrame),
-    rotation: evaluateKeyframedValue(pro.transform.rotation, kf.rotation, localFrame),
+    positionX:
+      evaluateKeyframedValue(pro.transform.positionX, kf.positionX, localFrame) +
+      presetFx.motionPosXDelta,
+    positionY:
+      evaluateKeyframedValue(pro.transform.positionY, kf.positionY, localFrame) +
+      presetFx.motionPosYDelta,
+    scaleX:
+      evaluateKeyframedValue(pro.transform.scaleX, kf.scaleX, localFrame) *
+      presetFx.motionScaleMult,
+    scaleY:
+      evaluateKeyframedValue(pro.transform.scaleY, kf.scaleY, localFrame) *
+      presetFx.motionScaleMult,
+    rotation:
+      evaluateKeyframedValue(pro.transform.rotation, kf.rotation, localFrame) +
+      presetFx.motionRotDelta,
     anchorX: pro.transform.anchorX,
     anchorY: pro.transform.anchorY,
-    opacity: Math.max(0, Math.min(1, evaluateKeyframedValue(pro.transform.opacity, kf.opacity, localFrame))),
+    opacity: Math.max(
+      0,
+      Math.min(1, evaluateKeyframedValue(pro.transform.opacity, kf.opacity, localFrame))
+    ),
   };
 
   let exposure = pro.color.exposure;
@@ -443,34 +492,66 @@ export function computeEffectiveClipParams(
     contrast *= 1.1;
   }
 
+  // Layer composable preset stack color deltas cleanly on top
+  exposure = Math.max(-2, Math.min(2, exposure + presetFx.exposureDelta));
+  contrast = Math.max(0.2, Math.min(2.5, contrast * presetFx.contrastMult));
+  saturation = Math.max(0, Math.min(2.5, saturation * presetFx.saturationMult));
+  temperature = Math.max(-1, Math.min(1, temperature + presetFx.temperatureDelta));
+
   const color: ClipColorGrade = {
     ...pro.color,
     exposure,
     contrast,
     saturation,
     temperature,
-    glow: Math.max(0, Math.min(1, pro.color.glow + simple.glowOffset)),
+    glow: Math.max(0, Math.min(1, pro.color.glow + simple.glowOffset + presetFx.glowDelta)),
   };
 
   const baseVol = evaluateKeyframedValue(pro.audio.volume, kf.volume, localFrame);
   const volume = Math.max(0, Math.min(2, baseVol + simple.volumeOffset));
   const speed = Math.max(0.25, Math.min(4, pro.speed * simple.speedMultiplier));
   const autoDuck =
-    simple.autoDuckOverride !== null ? simple.autoDuckOverride : pro.audio.autoDuck;
+    simple.autoDuckOverride !== null
+      ? simple.autoDuckOverride
+      : presetFx.audioAutoDuckOverride !== null
+      ? presetFx.audioAutoDuckOverride
+      : pro.audio.autoDuck;
+
+  const audio: ClipAudioSettings = {
+    ...pro.audio,
+    volume,
+    autoDuck,
+    eqLowDb: Math.max(-12, Math.min(12, pro.audio.eqLowDb + presetFx.audioEqLowDelta)),
+    eqMidDb: Math.max(-12, Math.min(12, pro.audio.eqMidDb + presetFx.audioEqMidDelta)),
+    eqHighDb: Math.max(-12, Math.min(12, pro.audio.eqHighDb + presetFx.audioEqHighDelta)),
+    highPassHz:
+      presetFx.audioHighPassHz !== null
+        ? Math.max(pro.audio.highPassHz, presetFx.audioHighPassHz)
+        : pro.audio.highPassHz,
+    compressorThresholdDb:
+      presetFx.audioCompressorThresholdDb !== null
+        ? presetFx.audioCompressorThresholdDb
+        : pro.audio.compressorThresholdDb,
+    compressorRatio:
+      presetFx.audioCompressorRatio !== null
+        ? presetFx.audioCompressorRatio
+        : pro.audio.compressorRatio,
+    noiseReduction: Math.max(
+      0,
+      Math.min(1, pro.audio.noiseReduction + presetFx.audioNoiseReductionDelta)
+    ),
+  };
 
   return {
     transform,
     color,
-    audio: {
-      ...pro.audio,
-      volume,
-      autoDuck,
-    },
+    audio,
     volume,
     pan: pro.audio.pan,
     speed,
     autoDuck,
     stylePreset: simple.stylePreset,
+    presetFx,
   };
 }
 
@@ -608,6 +689,12 @@ export function deserializeOTIO(jsonText: string): OtioTimeline {
     const kind: TrackKind = t.kind === 'Audio' ? 'Audio' : 'Video';
     const children = (t.children || []).map((c, cIdx) => {
       if (c.OTIO_SCHEMA === 'Clip.2') {
+        const proMeta = defaultProMetadata(
+          c.metadata?.['ntkcutstudio.pro'] || c.metadata?.['cutcraft.pro']
+        );
+        const simpleMeta = defaultSimpleModifiers(
+          c.metadata?.['ntkcutstudio.simple'] || c.metadata?.['cutcraft.simple']
+        );
         return {
           ...c,
           id: c.id || `clip-${idx}-${cIdx}`,
@@ -616,8 +703,10 @@ export function deserializeOTIO(jsonText: string): OtioTimeline {
           markers: c.markers || [],
           metadata: {
             ...c.metadata,
-            'cutcraft.pro': defaultProMetadata(c.metadata?.['cutcraft.pro']),
-            'cutcraft.simple': defaultSimpleModifiers(c.metadata?.['cutcraft.simple']),
+            'cutcraft.pro': proMeta,
+            'cutcraft.simple': simpleMeta,
+            'ntkcutstudio.pro': proMeta,
+            'ntkcutstudio.simple': simpleMeta,
           },
         } as OtioClip;
       }

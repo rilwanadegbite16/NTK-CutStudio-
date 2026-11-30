@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import {
   Captions,
   Film,
+  Images,
   Mic,
   Pause,
   Play,
@@ -13,9 +14,10 @@ import {
   Upload,
   Wand2,
 } from 'lucide-react';
-import { EditCommand } from '../core/commandStore';
+import { ClipAttributeSnapshot, EditCommand } from '../core/commandStore';
 import {
   AspectRatioPreset,
+  MediaReference,
   OtioClip,
   OtioTimeline,
   computeEffectiveClipParams,
@@ -27,7 +29,9 @@ import {
 import { rationalTime, toTimecode } from '../core/rationalTime';
 import { aiAccelerator } from '../engine/aiAccelerator';
 import { getMediaThumbnailDataUrl } from '../engine/syntheticFootage';
+import { PresetEffectsStudio } from './PresetEffectsStudio';
 import { ProgramMonitor } from './ProgramMonitor';
+import { SlideshowCreator } from './SlideshowCreator';
 
 interface MobileWorkspaceProps {
   mode: 'simple' | 'pro';
@@ -35,14 +39,17 @@ interface MobileWorkspaceProps {
   playheadFrame: number;
   isPlaying: boolean;
   selectedClipId: string | null;
+  copiedAttributes: ClipAttributeSnapshot | null;
+  onCopyAttributes: (clip: OtioClip) => void;
   onSelectClip: (clipId: string | null) => void;
   onSeekFrame: (frame: number) => void;
   onTogglePlay: () => void;
   onDispatch: (cmd: EditCommand) => void;
-  onImportFiles: (files: FileList | null) => void;
+  onImportFiles: (files: FileList | null) => Promise<MediaReference[]>;
+  onOpenExport: () => void;
 }
 
-type MobileTab = 'edit' | 'media' | 'adjust' | 'ai';
+type MobileTab = 'edit' | 'slideshow' | 'media' | 'adjust' | 'ai';
 
 export const MobileWorkspace: React.FC<MobileWorkspaceProps> = ({
   mode,
@@ -50,13 +57,17 @@ export const MobileWorkspace: React.FC<MobileWorkspaceProps> = ({
   playheadFrame,
   isPlaying,
   selectedClipId,
+  copiedAttributes,
+  onCopyAttributes,
   onSelectClip,
   onSeekFrame,
   onTogglePlay,
   onDispatch,
   onImportFiles,
+  onOpenExport,
 }) => {
   const [activeTab, setActiveTab] = useState<MobileTab>('edit');
+  const [adjustSubTab, setAdjustSubTab] = useState<'sliders' | 'presets'>('presets');
   const [aiStatus, setAiStatus] = useState<string | null>(null);
 
   const settings = timeline.metadata['cutcraft.settings'];
@@ -220,6 +231,16 @@ export const MobileWorkspace: React.FC<MobileWorkspaceProps> = ({
 
         {/* Active Drawer Section */}
         <div className="rounded-xl border border-[#262b38] bg-[#191c24] p-3">
+          {activeTab === 'slideshow' && (
+            <SlideshowCreator
+              timeline={timeline}
+              onDispatch={onDispatch}
+              onImportFiles={onImportFiles}
+              onOpenExport={onOpenExport}
+              compact={true}
+            />
+          )}
+
           {activeTab === 'edit' && activeClip && eff && pro && (
             <div className="space-y-3">
               <div className="flex items-center justify-between gap-2">
@@ -282,63 +303,100 @@ export const MobileWorkspace: React.FC<MobileWorkspaceProps> = ({
             </div>
           )}
 
-          {activeTab === 'adjust' && activeClip && eff && pro && (
+          {activeTab === 'adjust' && (
             <div className="space-y-3">
-              <div>
-                <div className="flex justify-between text-xs mb-1">
-                  <span>Volume</span>
-                  <span className="font-mono-tabular">{Math.round(eff.volume * 100)}%</span>
-                </div>
-                <input
-                  type="range"
-                  aria-label="Mobile Volume"
-                  min={0}
-                  max={1.5}
-                  step={0.05}
-                  value={eff.volume}
-                  onChange={(e) => {
-                    const val = parseFloat(e.target.value);
-                    if (mode === 'pro') {
-                      onDispatch({ type: 'UPDATE_PRO_CLIP', clipId: activeClip.id, audio: { volume: val } });
-                    } else {
-                      onDispatch({
-                        type: 'UPDATE_SIMPLE_MACRO',
-                        clipId: activeClip.id,
-                        modifiers: { volumeOffset: Number((val - pro.audio.volume).toFixed(3)) },
-                      });
-                    }
-                  }}
-                  className="nle-slider w-full"
-                />
+              <div className="grid grid-cols-2 gap-1 bg-[#12151c] p-1 rounded-lg border border-[#2a3040]">
+                <button
+                  type="button"
+                  onClick={() => setAdjustSubTab('presets')}
+                  className={`py-1.5 rounded-md text-xs font-semibold transition-colors ${
+                    adjustSubTab === 'presets' ? 'bg-blue-600 text-white' : 'text-[#9aa4b8]'
+                  }`}
+                >
+                  FX &amp; Presets
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAdjustSubTab('sliders')}
+                  className={`py-1.5 rounded-md text-xs font-semibold transition-colors ${
+                    adjustSubTab === 'sliders' ? 'bg-blue-600 text-white' : 'text-[#9aa4b8]'
+                  }`}
+                >
+                  Quick Sliders
+                </button>
               </div>
 
-              <div>
-                <div className="flex justify-between text-xs mb-1">
-                  <span>Glow</span>
-                  <span className="font-mono-tabular">{Math.round(eff.color.glow * 100)}%</span>
-                </div>
-                <input
-                  type="range"
-                  aria-label="Mobile Glow"
-                  min={0}
-                  max={1}
-                  step={0.05}
-                  value={eff.color.glow}
-                  onChange={(e) => {
-                    const val = parseFloat(e.target.value);
-                    if (mode === 'pro') {
-                      onDispatch({ type: 'UPDATE_PRO_CLIP', clipId: activeClip.id, color: { glow: val } });
-                    } else {
-                      onDispatch({
-                        type: 'UPDATE_SIMPLE_MACRO',
-                        clipId: activeClip.id,
-                        modifiers: { glowOffset: Number((val - pro.color.glow).toFixed(3)) },
-                      });
-                    }
-                  }}
-                  className="nle-slider w-full"
+              {adjustSubTab === 'presets' && (
+                <PresetEffectsStudio
+                  timeline={timeline}
+                  activeClip={activeClip}
+                  playheadFrame={playheadFrame}
+                  copiedAttributes={copiedAttributes}
+                  onCopyAttributes={onCopyAttributes}
+                  onDispatch={onDispatch}
+                  compact
                 />
-              </div>
+              )}
+
+              {adjustSubTab === 'sliders' && activeClip && eff && pro && (
+                <div className="space-y-3">
+                  <div>
+                    <div className="flex justify-between text-xs mb-1">
+                      <span>Volume</span>
+                      <span className="font-mono-tabular">{Math.round(eff.volume * 100)}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      aria-label="Mobile Volume"
+                      min={0}
+                      max={1.5}
+                      step={0.05}
+                      value={eff.volume}
+                      onChange={(e) => {
+                        const val = parseFloat(e.target.value);
+                        if (mode === 'pro') {
+                          onDispatch({ type: 'UPDATE_PRO_CLIP', clipId: activeClip.id, audio: { volume: val } });
+                        } else {
+                          onDispatch({
+                            type: 'UPDATE_SIMPLE_MACRO',
+                            clipId: activeClip.id,
+                            modifiers: { volumeOffset: Number((val - pro.audio.volume).toFixed(3)) },
+                          });
+                        }
+                      }}
+                      className="nle-slider w-full"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="flex justify-between text-xs mb-1">
+                      <span>Glow</span>
+                      <span className="font-mono-tabular">{Math.round(eff.color.glow * 100)}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      aria-label="Mobile Glow"
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={eff.color.glow}
+                      onChange={(e) => {
+                        const val = parseFloat(e.target.value);
+                        if (mode === 'pro') {
+                          onDispatch({ type: 'UPDATE_PRO_CLIP', clipId: activeClip.id, color: { glow: val } });
+                        } else {
+                          onDispatch({
+                            type: 'UPDATE_SIMPLE_MACRO',
+                            clipId: activeClip.id,
+                            modifiers: { glowOffset: Number((val - pro.color.glow).toFixed(3)) },
+                          });
+                        }
+                      }}
+                      className="nle-slider w-full"
+                    />
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -446,14 +504,15 @@ export const MobileWorkspace: React.FC<MobileWorkspaceProps> = ({
       {/* Ergonomic Thumb-Zone Bottom Tab Bar (Compact <= 56px to stay well under 15% mobile sticky cap) */}
       <nav
         aria-label="Mobile workspace tabs"
-        className="h-14 pb-safe shrink-0 bg-[#171a22] border-t border-[#262b38] grid grid-cols-4 items-center"
+        className="h-14 pb-safe shrink-0 bg-[#171a22] border-t border-[#262b38] grid grid-cols-5 items-center"
       >
         {(
           [
             { id: 'edit', label: 'Edit', icon: Scissors },
+            { id: 'slideshow', label: 'Slideshow', icon: Images },
             { id: 'media', label: 'Media', icon: Film },
             { id: 'adjust', label: 'Adjust', icon: Sliders },
-            { id: 'ai', label: 'AI Tools', icon: Sparkles },
+            { id: 'ai', label: 'AI', icon: Sparkles },
           ] as const
         ).map(({ id, label, icon: Icon }) => {
           const active = activeTab === id;

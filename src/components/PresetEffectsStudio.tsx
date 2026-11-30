@@ -1,0 +1,808 @@
+import React, { useMemo, useState } from 'react';
+import {
+  ArrowDown,
+  ArrowUp,
+  BookmarkPlus,
+  ClipboardCopy,
+  ClipboardPaste,
+  Download,
+  Eye,
+  EyeOff,
+  FileCode2,
+  Keyboard,
+  Layers,
+  Search,
+  Sparkles,
+  Trash2,
+  Upload,
+  Wand2,
+  X,
+} from 'lucide-react';
+import { ClipAttributeSnapshot, EditCommand } from '../core/commandStore';
+import { parseCubeLut } from '../core/cubeLut';
+import {
+  OtioClip,
+  OtioTimeline,
+  getTimelineTracks,
+} from '../core/otioSchema';
+import {
+  BUILT_IN_PRESETS,
+  BUILT_IN_TRANSITIONS,
+  PresetBlendMode,
+  PresetCategory,
+  PresetDefinition,
+  PresetStackItem,
+  SHORTCUT_PROFILES,
+  ShortcutProfileId,
+  TransitionPresetDefinition,
+  parsePresetBundle,
+  serializePresetBundle,
+} from '../core/presetRegistry';
+
+interface PresetEffectsStudioProps {
+  timeline: OtioTimeline;
+  activeClip: OtioClip | null;
+  playheadFrame: number;
+  copiedAttributes: ClipAttributeSnapshot | null;
+  onCopyAttributes: (clip: OtioClip) => void;
+  onDispatch: (cmd: EditCommand) => void;
+  /** Compact mode fits smoothly inside Pro Inspector or Mobile drawer */
+  compact?: boolean;
+}
+
+type BrowserTab =
+  | 'trending'
+  | 'cinematic'
+  | 'color'
+  | 'transitions'
+  | 'motion'
+  | 'text'
+  | 'audio'
+  | 'custom';
+
+const CATEGORY_TABS: Array<{ id: BrowserTab; label: string }> = [
+  { id: 'trending', label: 'Trending' },
+  { id: 'cinematic', label: 'Cinematic' },
+  { id: 'color', label: 'Color & FX' },
+  { id: 'transitions', label: 'Transitions' },
+  { id: 'motion', label: 'Motion' },
+  { id: 'text', label: 'Text' },
+  { id: 'audio', label: 'Audio' },
+  { id: 'custom', label: 'My Presets' },
+];
+
+const BLEND_MODES: Array<{ id: PresetBlendMode; label: string }> = [
+  { id: 'normal', label: 'Normal' },
+  { id: 'screen', label: 'Screen' },
+  { id: 'multiply', label: 'Multiply' },
+  { id: 'overlay', label: 'Overlay' },
+  { id: 'soft-light', label: 'Soft Light' },
+];
+
+export const PresetEffectsStudio: React.FC<PresetEffectsStudioProps> = ({
+  timeline,
+  activeClip,
+  playheadFrame,
+  copiedAttributes,
+  onCopyAttributes,
+  onDispatch,
+  compact = false,
+}) => {
+  const [activeCat, setActiveCat] = useState<BrowserTab>('trending');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [showTip, setShowTip] = useState(true);
+  const [showProTools, setShowProTools] = useState(true);
+  const [customName, setCustomName] = useState('');
+  const [feedback, setFeedback] = useState<{ kind: 'info' | 'error'; text: string } | null>(null);
+
+  const settings = timeline.metadata['cutcraft.settings'];
+  const customPresets = (timeline.metadata['ntkcutstudio.customPresets'] || []) as PresetDefinition[];
+  const shortcutProfile = (timeline.metadata['ntkcutstudio.shortcutProfile'] ||
+    'default') as ShortcutProfileId;
+
+  const v1Track = useMemo(
+    () =>
+      getTimelineTracks(timeline).find(
+        (t) => t.kind === 'Video' && t.metadata['cutcraft.track'].code === 'V1'
+      ) || getTimelineTracks(timeline).find((t) => t.kind === 'Video'),
+    [timeline]
+  );
+
+  const clipStack: PresetStackItem[] = activeClip?.metadata['ntkcutstudio.presetStack'] || [];
+  const allPresets = useMemo(
+    () => [...customPresets, ...BUILT_IN_PRESETS],
+    [customPresets]
+  );
+
+  const filteredPresets = useMemo(() => {
+    if (activeCat === 'transitions') return [];
+    const q = searchQuery.trim().toLowerCase();
+    return allPresets.filter((p) => {
+      const catMatch =
+        activeCat === 'custom'
+          ? Boolean(p.isUserCustom)
+          : p.category === (activeCat as Exclude<PresetCategory, 'transitions'>);
+      if (!q) return catMatch;
+      return (
+        p.name.toLowerCase().includes(q) ||
+        p.shortDesc.toLowerCase().includes(q) ||
+        p.tags.some((t) => t.toLowerCase().includes(q))
+      );
+    });
+  }, [allPresets, activeCat, searchQuery]);
+
+  const filteredTransitions = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (activeCat !== 'transitions' && !q) return [];
+    return BUILT_IN_TRANSITIONS.filter((tr) => {
+      if (!q) return activeCat === 'transitions';
+      return (
+        tr.name.toLowerCase().includes(q) ||
+        tr.shortDesc.toLowerCase().includes(q) ||
+        tr.category.toLowerCase().includes(q)
+      );
+    });
+  }, [activeCat, searchQuery]);
+
+  const handleApplyPreset = (preset: PresetDefinition) => {
+    if (!activeClip) {
+      setFeedback({
+        kind: 'error',
+        text: 'Select a clip on the timeline (or add an Adjustment Layer) to stack this preset.',
+      });
+      return;
+    }
+    onDispatch({ type: 'ADD_PRESET_TO_STACK', clipId: activeClip.id, preset });
+    setFeedback({
+      kind: 'info',
+      text: `Stacked "${preset.name}" onto ${activeClip.name.replace(/_/g, ' ')}.`,
+    });
+  };
+
+  const handleApplyTransition = (tr: TransitionPresetDefinition) => {
+    if (!v1Track) return;
+    onDispatch({
+      type: 'APPLY_TRANSITION_PRESET',
+      trackId: v1Track.id,
+      afterClipId: activeClip?.id,
+      transitionType: tr.transitionType,
+      name: tr.name,
+      durationSec: tr.defaultDurationSec,
+      audioSweep: tr.audioSweep,
+    });
+    setFeedback({
+      kind: 'info',
+      text: `Applied "${tr.name}" (${tr.defaultDurationSec}s auto-fit) at the active cut.`,
+    });
+  };
+
+  const handleSaveCustomPreset = () => {
+    if (!activeClip) return;
+    const label = customName.trim() || `${activeClip.name.slice(0, 14)} Mix`;
+    const pro = activeClip.metadata['cutcraft.pro'];
+
+    const newPreset: PresetDefinition = {
+      id: `user-preset-${Date.now().toString(36)}`,
+      name: label,
+      shortDesc:
+        clipStack.length > 0
+          ? `Custom ${clipStack.length}-layer stack + clip color & audio mix.`
+          : 'Custom saved clip grade & audio parameters.',
+      category: 'custom',
+      tags: ['custom', 'user', 'mix'],
+      previewGradient: 'linear-gradient(135deg, #2563eb 0%, #8b5cf6 50%, #ec4899 100%)',
+      accentHex: '#a78bfa',
+      defaultIntensity: 100,
+      defaultBlendMode: 'normal',
+      isUserCustom: true,
+      params: {
+        exposure: pro.color.exposure,
+        contrast: pro.color.contrast - 1,
+        saturation: pro.color.saturation - 1,
+        temperature: pro.color.temperature,
+        glow: pro.color.glow,
+      },
+      bundledStack: clipStack.length > 0 ? JSON.parse(JSON.stringify(clipStack)) : undefined,
+    };
+
+    onDispatch({ type: 'SAVE_CUSTOM_PRESET', preset: newPreset });
+    setCustomName('');
+    setActiveCat('custom');
+    setFeedback({ kind: 'info', text: `Saved "${label}" to My Presets.` });
+  };
+
+  const handleImportCubeLut = async (files: FileList | null) => {
+    const file = files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = parseCubeLut(text, file.name);
+      if (!parsed.ok) {
+        setFeedback({ kind: 'error', text: parsed.error });
+        return;
+      }
+      const lutPreset: PresetDefinition = {
+        id: `cube-${Date.now().toString(36)}`,
+        name: `${parsed.lut.title} (.cube)`,
+        shortDesc: `Imported ${parsed.lut.dimension} LUT (${parsed.lut.size}${
+          parsed.lut.dimension === '3D' ? '³' : ''
+        } points).`,
+        category: 'custom',
+        tags: ['lut', 'cube', 'imported'],
+        previewGradient: 'linear-gradient(135deg, #0ea5e9 0%, #f59e0b 60%, #7c3aed 100%)',
+        accentHex: '#38bdf8',
+        defaultIntensity: 90,
+        defaultBlendMode: 'normal',
+        isUserCustom: true,
+        params: {},
+        customLut: parsed.lut,
+      };
+      onDispatch({ type: 'SAVE_CUSTOM_PRESET', preset: lutPreset });
+      if (activeClip) {
+        onDispatch({ type: 'ADD_PRESET_TO_STACK', clipId: activeClip.id, preset: lutPreset });
+      }
+      setActiveCat('custom');
+      setFeedback({
+        kind: 'info',
+        text: `Imported .cube LUT "${parsed.lut.title}" (${parsed.lut.size}³)${
+          activeClip ? ' and stacked onto active clip.' : '.'
+        }`,
+      });
+    } catch {
+      setFeedback({ kind: 'error', text: 'Failed to read .cube LUT file.' });
+    }
+  };
+
+  const handleImportPresetJson = async (files: FileList | null) => {
+    const file = files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const result = parsePresetBundle(text);
+      if (!result.ok) {
+        setFeedback({ kind: 'error', text: result.error });
+        return;
+      }
+      onDispatch({
+        type: 'IMPORT_PRESET_BUNDLE',
+        presets: result.bundle.presets,
+        shortcutProfile: result.bundle.shortcutProfile,
+      });
+      setActiveCat('custom');
+      setFeedback({
+        kind: 'info',
+        text: `Imported ${result.bundle.presets.length} preset${
+          result.bundle.presets.length === 1 ? '' : 's'
+        } from "${result.bundle.name}".`,
+      });
+    } catch {
+      setFeedback({ kind: 'error', text: 'Could not read preset bundle file.' });
+    }
+  };
+
+  const handleExportPresetBundle = () => {
+    const toExport = customPresets.length > 0 ? customPresets : BUILT_IN_PRESETS.slice(0, 4);
+    const json = serializePresetBundle(toExport, `${timeline.name} Preset Pack`, shortcutProfile);
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'ntkcutstudio-presets.json';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    setFeedback({
+      kind: 'info',
+      text: `Exported ${toExport.length} presets + "${SHORTCUT_PROFILES[shortcutProfile].name}" shortcuts as JSON.`,
+    });
+  };
+
+  return (
+    <div className="flex flex-col gap-2.5 text-[#e4e8f0]" data-testid="preset-effects-studio">
+      {/* Dismissible Concise Tip (Never a Blocking Modal) */}
+      {showTip && (
+        <div className="rounded-lg bg-[#151b28] border border-[#2a354d] px-2.5 py-2 text-[10px] text-[#b4c2dc] flex items-start justify-between gap-2">
+          <p className="leading-snug">
+            <span className="font-semibold text-blue-300">Mix &amp; Stack:</span> Click any preset to layer it on your clip, tweak 0–100% strength &amp; blend modes below, or drop an Adjustment Layer across multiple clips.
+          </p>
+          <button
+            type="button"
+            aria-label="Dismiss effects tip"
+            onClick={() => setShowTip(false)}
+            className="text-[#7c89a3] hover:text-white shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Search + Quick Actions Bar */}
+      <div className="space-y-1.5">
+        <div className="relative">
+          <Search className="w-3.5 h-3.5 text-[#7a8499] absolute left-2.5 top-1/2 -translate-y-1/2" />
+          <input
+            type="text"
+            aria-label="Search presets and transitions"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Search LUTs, transitions, film grain, voice..."
+            className="w-full rounded-lg bg-[#12151c] border border-[#2c3242] pl-8 pr-2.5 py-1.5 text-[11px] text-white placeholder-[#707a90] focus:outline-none focus:border-blue-500"
+          />
+        </div>
+
+        {/* Category Filter Tabs */}
+        <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
+          {CATEGORY_TABS.map((cat) => {
+            const active = activeCat === cat.id;
+            return (
+              <button
+                key={cat.id}
+                type="button"
+                onClick={() => setActiveCat(cat.id)}
+                className={`px-2 py-1 rounded-md text-[10px] font-medium whitespace-nowrap transition-colors ${
+                  active
+                    ? 'bg-blue-600 text-white'
+                    : 'bg-[#20242e] text-[#98a2b7] hover:text-white hover:bg-[#282d3a]'
+                }`}
+              >
+                {cat.label}
+                {cat.id === 'custom' && customPresets.length > 0 ? ` (${customPresets.length})` : ''}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Feedback Banner */}
+      {feedback && (
+        <div
+          className={`rounded-md px-2.5 py-1.5 text-[10px] flex items-center justify-between gap-2 border ${
+            feedback.kind === 'error'
+              ? 'bg-red-500/15 border-red-500/40 text-red-200'
+              : 'bg-blue-500/15 border-blue-500/35 text-blue-200'
+          }`}
+        >
+          <span className="leading-snug">{feedback.text}</span>
+          <button
+            type="button"
+            aria-label="Clear status message"
+            onClick={() => setFeedback(null)}
+            className="shrink-0 opacity-75 hover:opacity-100"
+          >
+            <X className="w-3 h-3" />
+          </button>
+        </div>
+      )}
+
+      {/* TRANSITIONS GRID */}
+      {filteredTransitions.length > 0 && (
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between text-[10px] text-[#8f99ad]">
+            <span className="font-semibold text-[#cbd2e2]">
+              Transitions ({filteredTransitions.length})
+            </span>
+            <span>Auto-fit cut duration</span>
+          </div>
+          <div className={`grid ${compact ? 'grid-cols-1' : 'grid-cols-2'} gap-1.5 max-h-[210px] overflow-y-auto pr-0.5`}>
+            {filteredTransitions.map((tr) => (
+              <button
+                key={tr.id}
+                type="button"
+                onClick={() => handleApplyTransition(tr)}
+                className="group rounded-lg border border-[#2d3343] bg-[#1e222d] hover:border-blue-400 p-1.5 text-left transition-colors"
+              >
+                <div
+                  className="h-9 rounded-md mb-1.5 relative overflow-hidden border border-white/10 flex items-end justify-between px-1.5 py-0.5"
+                  style={{ background: tr.previewGradient }}
+                >
+                  <span className="text-[9px] font-semibold text-white bg-black/50 px-1 rounded">
+                    {tr.category}
+                  </span>
+                  <span className="font-mono-tabular text-[9px] text-white bg-black/50 px-1 rounded">
+                    {tr.defaultDurationSec}s
+                  </span>
+                </div>
+                <div className="text-[11px] font-semibold text-white truncate">{tr.name}</div>
+                <div className="text-[9.5px] text-[#929cb0] line-clamp-2 leading-tight mt-0.5">
+                  {tr.shortDesc}
+                </div>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* PRESETS GRID */}
+      {activeCat !== 'transitions' && (
+        <div className="space-y-1.5">
+          {filteredPresets.length === 0 ? (
+            <div className="rounded-lg border border-dashed border-[#303748] bg-[#161922] p-3 text-center text-[10px] text-[#8d96aa] space-y-1">
+              <div className="font-medium text-[#cfd5e4]">
+                {activeCat === 'custom'
+                  ? 'No custom presets saved yet.'
+                  : 'No matching presets found.'}
+              </div>
+              <div>
+                {activeCat === 'custom'
+                  ? 'Stack effects below and click "Save Mix", or import a .cube LUT / JSON preset pack.'
+                  : 'Try clearing your search or switching categories.'}
+              </div>
+            </div>
+          ) : (
+            <div className={`grid ${compact ? 'grid-cols-1' : 'grid-cols-2'} gap-1.5 max-h-[210px] overflow-y-auto pr-0.5`}>
+              {filteredPresets.map((preset) => (
+                <div
+                  key={preset.id}
+                  className="rounded-lg border border-[#2d3343] bg-[#1e222d] hover:border-blue-400 p-1.5 transition-colors flex flex-col justify-between"
+                >
+                  <button
+                    type="button"
+                    onClick={() => handleApplyPreset(preset)}
+                    className="text-left w-full"
+                  >
+                    <div
+                      className="h-9 rounded-md mb-1.5 border border-white/10 flex items-end justify-between px-1.5 py-0.5"
+                      style={{ background: preset.previewGradient }}
+                    >
+                      <span className="text-[9px] font-semibold text-white bg-black/50 px-1 rounded capitalize">
+                        {preset.customLut || preset.params.builtInLutStyle
+                          ? '3D LUT'
+                          : preset.bundledStack
+                          ? `${preset.bundledStack.length}x Stack`
+                          : preset.category}
+                      </span>
+                      <span className="text-[9px] font-medium text-white bg-black/55 px-1 rounded">
+                        + Stack
+                      </span>
+                    </div>
+                    <div className="text-[11px] font-semibold text-white truncate">
+                      {preset.name}
+                    </div>
+                    <div className="text-[9.5px] text-[#929cb0] line-clamp-2 leading-tight mt-0.5">
+                      {preset.shortDesc}
+                    </div>
+                  </button>
+                  {preset.isUserCustom && (
+                    <div className="mt-1 pt-1 border-t border-[#2a3040] flex justify-end">
+                      <button
+                        type="button"
+                        aria-label={`Delete custom preset ${preset.name}`}
+                        onClick={() =>
+                          onDispatch({ type: 'DELETE_CUSTOM_PRESET', presetId: preset.id })
+                        }
+                        className="text-[9px] text-[#8d96aa] hover:text-red-400 inline-flex items-center gap-0.5"
+                      >
+                        <Trash2 className="w-2.5 h-2.5" />
+                        Remove
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* INLINE COMPOSABLE PRESET STACK MIXER (Premiere + DaVinci + Filmora Power) */}
+      <div className="rounded-lg bg-[#161922] border border-[#2b3142] p-2.5 space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => setShowProTools((v) => !v)}
+            className="flex items-center gap-1.5 text-[11px] font-semibold text-white"
+          >
+            <Layers className="w-3.5 h-3.5 text-blue-400" />
+            <span>
+              Preset Stack ({clipStack.length})
+            </span>
+          </button>
+          <div className="flex items-center gap-1">
+            {activeClip && (
+              <button
+                type="button"
+                title="Copy clip preset stack, color & audio attributes"
+                onClick={() => {
+                  onCopyAttributes(activeClip);
+                  setFeedback({
+                    kind: 'info',
+                    text: `Copied attributes from "${activeClip.name.replace(/_/g, ' ')}".`,
+                  });
+                }}
+                className="p-1 rounded bg-[#232836] hover:bg-[#2e3548] text-[#c5cee0] hover:text-white"
+                aria-label="Copy clip attributes"
+              >
+                <ClipboardCopy className="w-3 h-3" />
+              </button>
+            )}
+            {activeClip && copiedAttributes && (
+              <button
+                type="button"
+                title={`Paste attributes from ${copiedAttributes.sourceClipName}`}
+                onClick={() => {
+                  onDispatch({
+                    type: 'PASTE_CLIP_ATTRIBUTES',
+                    targetClipId: activeClip.id,
+                    snapshot: copiedAttributes,
+                  });
+                  setFeedback({
+                    kind: 'info',
+                    text: `Pasted attributes onto "${activeClip.name.replace(/_/g, ' ')}".`,
+                  });
+                }}
+                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-blue-600/30 border border-blue-500/40 text-[9.5px] font-medium text-blue-200 hover:bg-blue-600/45"
+                aria-label="Paste clip attributes"
+              >
+                <ClipboardPaste className="w-3 h-3" />
+                Paste
+              </button>
+            )}
+            <button
+              type="button"
+              title="Add a non-destructive Adjustment Layer on V2 above clips"
+              onClick={() => {
+                onDispatch({
+                  type: 'ADD_ADJUSTMENT_LAYER',
+                  startFrame: playheadFrame,
+                  durationFrames: settings.fps * 5,
+                  initialPreset: BUILT_IN_PRESETS[3], // Cinema Teal & Orange default
+                });
+                setFeedback({
+                  kind: 'info',
+                  text: 'Added 5s Adjustment Layer on V2 (select it on the timeline to edit its stack).',
+                });
+              }}
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-purple-600/25 border border-purple-500/40 text-[9.5px] font-medium text-purple-200 hover:bg-purple-600/40"
+            >
+              <Sparkles className="w-2.5 h-2.5" />
+              + Adj Layer
+            </button>
+          </div>
+        </div>
+
+        {showProTools && (
+          <div className="space-y-2">
+            {clipStack.length === 0 ? (
+              <div className="text-[10px] text-[#848ea4] py-1">
+                {activeClip
+                  ? `No stacked presets on "${activeClip.name.replace(/_/g, ' ')}" yet. Click any look, LUT, grain, or motion preset above to stack.`
+                  : 'Select a clip on the timeline to inspect and mix its preset stack.'}
+              </div>
+            ) : (
+              <div className="space-y-1.5 max-h-[190px] overflow-y-auto pr-0.5">
+                {clipStack.map((item, idx) => (
+                  <div
+                    key={item.id}
+                    className={`rounded-md border p-2 space-y-1.5 ${
+                      item.enabled
+                        ? 'bg-[#1f2430] border-[#31384a]'
+                        : 'bg-[#151820] border-[#252a36] opacity-65'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <button
+                          type="button"
+                          aria-label={`Toggle ${item.name}`}
+                          onClick={() =>
+                            activeClip &&
+                            onDispatch({
+                              type: 'UPDATE_PRESET_STACK_ITEM',
+                              clipId: activeClip.id,
+                              itemId: item.id,
+                              patch: { enabled: !item.enabled },
+                            })
+                          }
+                          className="text-blue-400 hover:text-white shrink-0"
+                        >
+                          {item.enabled ? (
+                            <Eye className="w-3.5 h-3.5" />
+                          ) : (
+                            <EyeOff className="w-3.5 h-3.5 text-[#6e778b]" />
+                          )}
+                        </button>
+                        <span className="text-[11px] font-medium text-white truncate">
+                          {idx + 1}. {item.name}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-0.5 shrink-0">
+                        <button
+                          type="button"
+                          aria-label={`Move ${item.name} up`}
+                          disabled={idx === 0}
+                          onClick={() =>
+                            activeClip &&
+                            onDispatch({
+                              type: 'REORDER_PRESET_STACK',
+                              clipId: activeClip.id,
+                              fromIndex: idx,
+                              toIndex: idx - 1,
+                            })
+                          }
+                          className="p-0.5 rounded text-[#8d96aa] hover:text-white disabled:opacity-30"
+                        >
+                          <ArrowUp className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`Move ${item.name} down`}
+                          disabled={idx === clipStack.length - 1}
+                          onClick={() =>
+                            activeClip &&
+                            onDispatch({
+                              type: 'REORDER_PRESET_STACK',
+                              clipId: activeClip.id,
+                              fromIndex: idx,
+                              toIndex: idx + 1,
+                            })
+                          }
+                          className="p-0.5 rounded text-[#8d96aa] hover:text-white disabled:opacity-30"
+                        >
+                          <ArrowDown className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`Remove ${item.name} from stack`}
+                          onClick={() =>
+                            activeClip &&
+                            onDispatch({
+                              type: 'REMOVE_PRESET_FROM_STACK',
+                              clipId: activeClip.id,
+                              itemId: item.id,
+                            })
+                          }
+                          className="p-0.5 rounded text-[#8d96aa] hover:text-red-400"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Intensity 0..100% + Blend Mode */}
+                    <div className="flex items-center gap-2">
+                      <span className="text-[9.5px] text-[#98a3b8] w-11 shrink-0 font-mono-tabular">
+                        {item.intensity}%
+                      </span>
+                      <input
+                        type="range"
+                        aria-label={`${item.name} intensity`}
+                        min={0}
+                        max={100}
+                        step={1}
+                        value={item.intensity}
+                        onChange={(e) =>
+                          activeClip &&
+                          onDispatch({
+                            type: 'UPDATE_PRESET_STACK_ITEM',
+                            clipId: activeClip.id,
+                            itemId: item.id,
+                            patch: { intensity: parseInt(e.target.value, 10) },
+                          })
+                        }
+                        className="nle-slider flex-1"
+                      />
+                      <select
+                        aria-label={`${item.name} blend mode`}
+                        value={item.blendMode}
+                        onChange={(e) =>
+                          activeClip &&
+                          onDispatch({
+                            type: 'UPDATE_PRESET_STACK_ITEM',
+                            clipId: activeClip.id,
+                            itemId: item.id,
+                            patch: { blendMode: e.target.value as PresetBlendMode },
+                          })
+                        }
+                        className="rounded bg-[#101319] border border-[#2d3344] px-1 py-0.5 text-[9.5px] text-[#dce2f0]"
+                      >
+                        {BLEND_MODES.map((bm) => (
+                          <option key={bm.id} value={bm.id}>
+                            {bm.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* Save Current Stack as Custom Preset */}
+            <div className="flex items-center gap-1.5 pt-1 border-t border-[#262c3a]">
+              <input
+                type="text"
+                aria-label="Custom preset name"
+                value={customName}
+                onChange={(e) => setCustomName(e.target.value)}
+                placeholder="Save stack as custom preset..."
+                className="flex-1 min-w-0 rounded bg-[#10131a] border border-[#2b3142] px-2 py-1 text-[10px] text-white placeholder-[#6f798f] focus:outline-none focus:border-blue-500"
+              />
+              <button
+                type="button"
+                disabled={!activeClip}
+                onClick={handleSaveCustomPreset}
+                className="shrink-0 inline-flex items-center gap-1 rounded bg-blue-600 hover:bg-blue-500 disabled:opacity-40 px-2 py-1 text-[10px] font-semibold text-white"
+              >
+                <BookmarkPlus className="w-3 h-3" />
+                Save Mix
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* EXTERNAL OPEN FORMATS (.cube 3D LUT + JSON Preset Bundles) & KEYBOARD SHORTCUTS */}
+      <div className="rounded-lg bg-[#141720] border border-[#272d3d] p-2.5 space-y-2">
+        <div className="grid grid-cols-3 gap-1">
+          <label className="rounded bg-[#222735] hover:bg-[#2c3345] border border-[#32394d] px-1.5 py-1.5 flex items-center justify-center gap-1 text-[9.5px] font-medium text-[#dce2f0] cursor-pointer text-center">
+            <Wand2 className="w-3 h-3 text-amber-400 shrink-0" />
+            <span>Import .cube</span>
+            <input
+              type="file"
+              accept=".cube,.CUBE"
+              onChange={(e) => {
+                void handleImportCubeLut(e.target.files);
+                e.target.value = '';
+              }}
+              className="hidden"
+              aria-label="Import .cube 3D LUT file"
+            />
+          </label>
+          <label className="rounded bg-[#222735] hover:bg-[#2c3345] border border-[#32394d] px-1.5 py-1.5 flex items-center justify-center gap-1 text-[9.5px] font-medium text-[#dce2f0] cursor-pointer text-center">
+            <Upload className="w-3 h-3 text-blue-400 shrink-0" />
+            <span>Import JSON</span>
+            <input
+              type="file"
+              accept=".json,application/json"
+              onChange={(e) => {
+                void handleImportPresetJson(e.target.files);
+                e.target.value = '';
+              }}
+              className="hidden"
+              aria-label="Import JSON preset bundle"
+            />
+          </label>
+          <button
+            type="button"
+            onClick={handleExportPresetBundle}
+            className="rounded bg-[#222735] hover:bg-[#2c3345] border border-[#32394d] px-1.5 py-1.5 flex items-center justify-center gap-1 text-[9.5px] font-medium text-[#dce2f0]"
+          >
+            <Download className="w-3 h-3 text-emerald-400 shrink-0" />
+            <span>Export Pack</span>
+          </button>
+        </div>
+
+        {/* Keyboard Shortcut Mapping Profile */}
+        <div className="flex items-center justify-between gap-2 pt-1 border-t border-[#242938]">
+          <span className="inline-flex items-center gap-1 text-[10px] text-[#9aa4b8]">
+            <Keyboard className="w-3 h-3 text-blue-400" />
+            Keymap
+          </span>
+          <select
+            aria-label="Keyboard shortcut profile"
+            value={shortcutProfile}
+            onChange={(e) =>
+              onDispatch({
+                type: 'SET_SHORTCUT_PROFILE',
+                profile: e.target.value as ShortcutProfileId,
+              })
+            }
+            className="rounded bg-[#10131a] border border-[#2d3446] px-2 py-0.5 text-[10px] text-white"
+          >
+            {(Object.keys(SHORTCUT_PROFILES) as ShortcutProfileId[]).map((pid) => (
+              <option key={pid} value={pid}>
+                {SHORTCUT_PROFILES[pid].name}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="flex items-start gap-1.5 text-[9.5px] text-[#7f899f] leading-snug">
+          <FileCode2 className="w-3 h-3 shrink-0 mt-0.5 text-[#8c97b0]" />
+          <span>
+            Open <strong className="text-[#aeb7ca]">.cube</strong> 3D LUTs &amp; JSON preset/shortcut bundles import directly. Proprietary binary files from closed commercial editors can be converted to open JSON presets or <strong className="text-[#aeb7ca]">.cube</strong> LUTs.
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+};

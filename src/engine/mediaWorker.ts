@@ -188,7 +188,22 @@ class MinimalWebMMuxer {
       this.ebmlElement([0x86], enc.encode(this.codecId)),
       this.ebmlElement([0xe0], videoSettings),
     ]);
-    const tracks = this.ebmlElement([0xae], videoTrackEntry);
+    // Audio Track Entry (Track 2 - Opus 48kHz Stereo)
+    const audioSettings = this.concat([
+      this.ebmlElement([0x9f], new Uint8Array([2])), // Channels: 2
+      this.ebmlElement([0x62, 0x64], new Uint8Array([16])), // BitDepth: 16
+    ]);
+    const audioTrackEntry = this.concat([
+      this.ebmlElement([0xd7], new Uint8Array([2])),
+      this.ebmlElement([0x73, 0xc5], new Uint8Array([2])),
+      this.ebmlElement([0x83], new Uint8Array([2])), // Audio
+      this.ebmlElement([0x86], enc.encode('A_OPUS')),
+      this.ebmlElement([0xe1], audioSettings),
+    ]);
+    const tracks = this.concat([
+      this.ebmlElement([0xae], videoTrackEntry),
+      this.ebmlElement([0xae], audioTrackEntry),
+    ]);
     this.push(this.ebmlElement([0x16, 0x54, 0xae, 0x6b], tracks));
   }
 
@@ -236,6 +251,7 @@ class MinimalWebMMuxer {
 
 class MinimalMp4Muxer {
   private videoSamples: Array<{ data: Uint8Array; durationTicks: number; isKeyFrame: boolean }> = [];
+  private audioSamples: Array<{ data: Uint8Array; durationTicks: number }> = [];
   private totalMediaBytes = 0;
   private timescale = 90000;
 
@@ -247,12 +263,13 @@ class MinimalMp4Muxer {
     this.totalMediaBytes += data.byteLength;
   }
 
-  addAudioChunk(_data: Uint8Array, _timestampMs: number): void {
-    // Reserved for audio track muxing when AudioEncoder output chunks arrive
+  addAudioChunk(data: Uint8Array, _timestampMs: number): void {
+    this.audioSamples.push({ data, durationTicks: 1800 }); // 20ms frame at 90kHz timescale
+    this.totalMediaBytes += data.byteLength;
   }
 
   getByteLength(): number {
-    return this.totalMediaBytes + 512;
+    return this.totalMediaBytes + 512 + this.audioSamples.length * 8;
   }
 
   private box(type: string, payload: Uint8Array): Uint8Array {

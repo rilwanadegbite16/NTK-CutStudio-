@@ -1,7 +1,8 @@
 /**
- * Timeline frame evaluator: resolves all active Video tracks, transitions,
- * keyframed Pro transforms/colors, non-destructive Simple modifiers, and captions
- * into an ordered CompositorLayer[] list at any exact integer frame.
+ * Timeline frame evaluator: resolves all active Video tracks, Adjustment Layers,
+ * 12 rich Transitions, keyframed Pro transforms/colors, composable Preset Stacks,
+ * non-destructive Simple modifiers, and kinetic captions into ordered CompositorLayer[]
+ * at any exact integer frame.
  */
 
 import { BrowserCompositorLayer } from './gpuCompositor';
@@ -13,6 +14,7 @@ import {
   getTimelineTracks,
   getTrackLayout,
 } from '../core/otioSchema';
+import { PresetStackItem } from '../core/presetRegistry';
 import { renderMediaFrameToCanvas } from './syntheticFootage';
 
 export function buildCompositorLayersAtFrame(
@@ -27,6 +29,39 @@ export function buildCompositorLayersAtFrame(
 
   // Reverse so V1 renders at bottom (zIndex 0) and V2..Vn composite cleanly above it
   const orderedTracks = [...videoTracks].reverse();
+
+  // First pass: collect active Adjustment Layer preset stacks from upper tracks so
+  // underlying tracks inherit stacked grades, LUTs, grain, vignette, and motion cleanly.
+  const activeAdjustmentStacksByTrackIdx: PresetStackItem[][] = orderedTracks.map(() => []);
+  const trackAdjustmentLists: PresetStackItem[][] = orderedTracks.map((track) => {
+    const hdr = track.metadata['cutcraft.track'];
+    if (hdr.muted || !track.enabled) return [];
+    if (hasSolo && !hdr.solo) return [];
+    const layout = getTrackLayout(track, fps);
+    const activeAdj = layout.find(
+      (e) =>
+        e.item.OTIO_SCHEMA === 'Clip.2' &&
+        e.item.enabled &&
+        Boolean(e.item.metadata['ntkcutstudio.isAdjustmentLayer']) &&
+        frame >= e.start.value &&
+        frame < e.end.value
+    );
+    if (activeAdj && activeAdj.item.OTIO_SCHEMA === 'Clip.2') {
+      return activeAdj.item.metadata['ntkcutstudio.presetStack'] || [];
+    }
+    return [];
+  });
+
+  for (let i = 0; i < orderedTracks.length; i++) {
+    const above: PresetStackItem[] = [];
+    for (let upper = i + 1; upper < orderedTracks.length; upper++) {
+      if (trackAdjustmentLists[upper].length > 0) {
+        above.push(...trackAdjustmentLists[upper]);
+      }
+    }
+    activeAdjustmentStacksByTrackIdx[i] = above;
+  }
+
   const layers: BrowserCompositorLayer[] = [];
 
   for (let tIdx = 0; tIdx < orderedTracks.length; tIdx++) {
@@ -36,6 +71,7 @@ export function buildCompositorLayersAtFrame(
     if (hasSolo && !hdr.solo) continue;
 
     const layout = getTrackLayout(track, fps);
+    const adjustmentStack = activeAdjustmentStacksByTrackIdx[tIdx];
 
     // Check if an active Transition overlaps this frame
     const activeTransition = layout.find(
@@ -56,10 +92,20 @@ export function buildCompositorLayersAtFrame(
 
     if (activeClipEntry && activeClipEntry.item.OTIO_SCHEMA === 'Clip.2') {
       const clip = activeClipEntry.item;
+
+      // Adjustment layers modify tracks below; they do not draw an opaque rectangle themselves
+      if (clip.metadata['ntkcutstudio.isAdjustmentLayer']) {
+        continue;
+      }
+
       const localFrame = frame - activeClipEntry.start.value;
-      const eff = computeEffectiveClipParams(clip, localFrame);
+      const eff = computeEffectiveClipParams(clip, localFrame, adjustmentStack);
 
       let transitionAlpha = 1;
+      let transitionType: OtioTransition['transition_type'] | undefined;
+      let transitionProgress: number | undefined;
+      let isIncomingTransition = false;
+
       if (activeTransition && activeTransition.item.OTIO_SCHEMA === 'Transition.1') {
         const tr = activeTransition.item as OtioTransition;
         const trSpan = Math.max(1, tr.in_offset.value + tr.out_offset.value);
@@ -67,17 +113,23 @@ export function buildCompositorLayersAtFrame(
           0,
           Math.min(1, (frame - activeTransition.start.value) / trSpan)
         );
-        // Outgoing clip fades down; incoming clip fades up
+        transitionType = tr.transition_type;
+        transitionProgress = progress;
+
         if (activeClipEntry.index < activeTransition.index) {
+          // Outgoing clip (first half of transition)
           transitionAlpha = 1 - progress;
-          // Also composite incoming clip underneath if available
+          isIncomingTransition = false;
+
+          // Composite incoming clip simultaneously so wipes, pushes, zooms & dissolves blend smoothly
           const nextClipEntry = layout.find(
             (e) => e.index > activeTransition.index && e.item.OTIO_SCHEMA === 'Clip.2'
           );
           if (nextClipEntry && nextClipEntry.item.OTIO_SCHEMA === 'Clip.2') {
             const incoming = nextClipEntry.item as OtioClip;
-            const incEff = computeEffectiveClipParams(incoming, 0);
-            const incSrcSec = incoming.source_range.start_time.value / fps;
+            const incLocal = Math.max(0, Math.round(progress * trSpan));
+            const incEff = computeEffectiveClipParams(incoming, incLocal, adjustmentStack);
+            const incSrcSec = (incoming.source_range.start_time.value + incLocal * incEff.speed) / fps;
             const incCanvas = renderMediaFrameToCanvas(
               incoming.media_reference,
               incSrcSec,
@@ -85,9 +137,10 @@ export function buildCompositorLayersAtFrame(
               options.height,
               options.useProxy
             );
+            const incSlide = incoming.metadata['ntkcutstudio.slideshow'];
             layers.push({
               clipId: incoming.id,
-              zIndex: tIdx * 10,
+              zIndex: tIdx * 10 + 1,
               source: incCanvas,
               opacity: incEff.transform.opacity,
               positionX: incEff.transform.positionX,
@@ -100,11 +153,72 @@ export function buildCompositorLayersAtFrame(
               saturation: incEff.color.saturation,
               temperature: incEff.color.temperature,
               glow: incEff.color.glow,
+              vignette: incEff.presetFx.vignette,
+              grain: incEff.presetFx.grain,
+              sharpen: incEff.presetFx.sharpen,
+              rgbSplit: incEff.presetFx.rgbSplit,
+              motionBlur: incEff.presetFx.motionBlur,
+              tintOverlay: incEff.presetFx.tintOverlay,
+              activeLut: incEff.presetFx.activeLut,
               transitionAlpha: progress,
+              transitionType: tr.transition_type,
+              transitionProgress: progress,
+              isIncomingTransition: true,
+              framingMode: incSlide?.framingMode,
             });
           }
         } else {
+          // Incoming clip (second half of transition)
           transitionAlpha = progress;
+          isIncomingTransition = true;
+
+          // Also composite outgoing clip tail underneath for seamless transition completion
+          const prevClipEntries = layout.filter(
+            (e) => e.index < activeTransition.index && e.item.OTIO_SCHEMA === 'Clip.2'
+          );
+          const prevClipEntry = prevClipEntries[prevClipEntries.length - 1];
+          if (prevClipEntry && prevClipEntry.item.OTIO_SCHEMA === 'Clip.2') {
+            const outgoing = prevClipEntry.item as OtioClip;
+            const outLocal = Math.max(0, outgoing.source_range.duration.value - 1);
+            const outEff = computeEffectiveClipParams(outgoing, outLocal, adjustmentStack);
+            const outSrcSec = (outgoing.source_range.start_time.value + outLocal * outEff.speed) / fps;
+            const outCanvas = renderMediaFrameToCanvas(
+              outgoing.media_reference,
+              outSrcSec,
+              options.width,
+              options.height,
+              options.useProxy
+            );
+            const outSlide = outgoing.metadata['ntkcutstudio.slideshow'];
+            layers.push({
+              clipId: `${outgoing.id}-tail`,
+              zIndex: tIdx * 10,
+              source: outCanvas,
+              opacity: outEff.transform.opacity,
+              positionX: outEff.transform.positionX,
+              positionY: outEff.transform.positionY,
+              scaleX: outEff.transform.scaleX,
+              scaleY: outEff.transform.scaleY,
+              rotationDeg: outEff.transform.rotation,
+              exposure: outEff.color.exposure,
+              contrast: outEff.color.contrast,
+              saturation: outEff.color.saturation,
+              temperature: outEff.color.temperature,
+              glow: outEff.color.glow,
+              vignette: outEff.presetFx.vignette,
+              grain: outEff.presetFx.grain,
+              sharpen: outEff.presetFx.sharpen,
+              rgbSplit: outEff.presetFx.rgbSplit,
+              motionBlur: outEff.presetFx.motionBlur,
+              tintOverlay: outEff.presetFx.tintOverlay,
+              activeLut: outEff.presetFx.activeLut,
+              transitionAlpha: 1 - progress,
+              transitionType: tr.transition_type,
+              transitionProgress: progress,
+              isIncomingTransition: false,
+              framingMode: outSlide?.framingMode,
+            });
+          }
         }
       }
 
@@ -113,6 +227,7 @@ export function buildCompositorLayersAtFrame(
         const dummy = document.createElement('canvas');
         dummy.width = 4;
         dummy.height = 4;
+        const tOverride = eff.presetFx.textOverride;
         layers.push({
           clipId: clip.id,
           zIndex: tIdx * 10 + 5,
@@ -131,10 +246,12 @@ export function buildCompositorLayersAtFrame(
           transitionAlpha,
           textOverlay: {
             text: textOverlay.text,
-            fontSize: textOverlay.fontSize,
-            color: textOverlay.color,
-            backgroundColor: textOverlay.backgroundColor,
-            positionY: textOverlay.positionY,
+            fontSize: tOverride?.fontSize ?? textOverlay.fontSize,
+            color: tOverride?.color ?? textOverlay.color,
+            backgroundColor: tOverride?.backgroundColor ?? textOverlay.backgroundColor,
+            positionY: tOverride?.positionY ?? textOverlay.positionY,
+            animation: eff.presetFx.textAnimation ?? 'none',
+            localFrame,
           },
         });
       } else {
@@ -148,9 +265,23 @@ export function buildCompositorLayersAtFrame(
           options.height,
           options.useProxy
         );
+        const slideMeta = clip.metadata['ntkcutstudio.slideshow'];
+        const collageSources =
+          slideMeta &&
+          slideMeta.collageLayout !== 'single' &&
+          slideMeta.collageMedia &&
+          slideMeta.collageMedia.length > 0
+            ? [
+                frameCanvas,
+                ...slideMeta.collageMedia.map((m) =>
+                  renderMediaFrameToCanvas(m, sourceSec, options.width, options.height, options.useProxy)
+                ),
+              ]
+            : undefined;
+
         layers.push({
           clipId: clip.id,
-          zIndex: tIdx * 10 + 2,
+          zIndex: tIdx * 10 + (isIncomingTransition ? 3 : 2),
           source: frameCanvas,
           opacity: eff.transform.opacity,
           positionX: eff.transform.positionX,
@@ -163,7 +294,20 @@ export function buildCompositorLayersAtFrame(
           saturation: eff.color.saturation,
           temperature: eff.color.temperature,
           glow: eff.color.glow,
+          vignette: eff.presetFx.vignette,
+          grain: eff.presetFx.grain,
+          sharpen: eff.presetFx.sharpen,
+          rgbSplit: eff.presetFx.rgbSplit,
+          motionBlur: eff.presetFx.motionBlur,
+          tintOverlay: eff.presetFx.tintOverlay,
+          activeLut: eff.presetFx.activeLut,
           transitionAlpha,
+          transitionType,
+          transitionProgress,
+          isIncomingTransition,
+          framingMode: slideMeta?.framingMode,
+          collageLayout: slideMeta?.collageLayout,
+          collageSources,
         });
       }
     }

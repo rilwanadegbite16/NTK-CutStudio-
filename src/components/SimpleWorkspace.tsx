@@ -2,6 +2,7 @@ import React, { useMemo, useRef, useState } from 'react';
 import {
   Captions,
   Film,
+  Images,
   Mic,
   Music,
   Pause,
@@ -17,7 +18,7 @@ import {
   Wand2,
 } from 'lucide-react';
 import { SilenceRegion } from '../core/adapters';
-import { EditCommand } from '../core/commandStore';
+import { ClipAttributeSnapshot, EditCommand } from '../core/commandStore';
 import {
   AspectRatioPreset,
   MediaReference,
@@ -32,40 +33,40 @@ import {
 import { rationalTime, toTimecode } from '../core/rationalTime';
 import { aiAccelerator } from '../engine/aiAccelerator';
 import { getMediaThumbnailDataUrl } from '../engine/syntheticFootage';
+import { PresetEffectsStudio } from './PresetEffectsStudio';
 import { ProgramMonitor } from './ProgramMonitor';
+import { SlideshowCreator } from './SlideshowCreator';
 
 interface SimpleWorkspaceProps {
   timeline: OtioTimeline;
   playheadFrame: number;
   isPlaying: boolean;
   selectedClipId: string | null;
+  copiedAttributes: ClipAttributeSnapshot | null;
+  onCopyAttributes: (clip: OtioClip) => void;
   onSelectClip: (clipId: string | null) => void;
   onSeekFrame: (frame: number) => void;
   onTogglePlay: () => void;
   onDispatch: (cmd: EditCommand) => void;
-  onImportFiles: (files: FileList | null) => void;
+  onImportFiles: (files: FileList | null) => Promise<MediaReference[]>;
+  onOpenExport: () => void;
 }
 
-type LeftTab = 'media' | 'captions' | 'music' | 'effects';
-
-const STYLE_PRESETS = [
-  { id: null, name: 'Natural', desc: 'Original camera balance' },
-  { id: 'warm-vlog', name: 'Warm Coastal', desc: 'Golden highlights & lift' },
-  { id: 'cinematic', name: 'Cinematic Film', desc: 'Crisp contrast, soft rolloff' },
-  { id: 'vivid', name: 'Vivid Creator', desc: 'Punchy color saturation' },
-  { id: 'noir', name: 'Monochrome Noir', desc: 'High-contrast B&W' },
-];
+type LeftTab = 'media' | 'slideshow' | 'captions' | 'music' | 'effects';
 
 export const SimpleWorkspace: React.FC<SimpleWorkspaceProps> = ({
   timeline,
   playheadFrame,
   isPlaying,
   selectedClipId,
+  copiedAttributes,
+  onCopyAttributes,
   onSelectClip,
   onSeekFrame,
   onTogglePlay,
   onDispatch,
   onImportFiles,
+  onOpenExport,
 }) => {
   const [leftTab, setLeftTab] = useState<LeftTab>('media');
   const [zoomPxPerSec, setZoomPxPerSec] = useState<number>(42);
@@ -217,11 +218,12 @@ export const SimpleWorkspace: React.FC<SimpleWorkspaceProps> = ({
         {/* Left Vertical Icon Rail (matching reference 1) */}
         <nav
           aria-label="Simple Mode tool categories"
-          className="w-[62px] shrink-0 bg-[#18191e] border-r border-[#262933] flex flex-col items-center py-2.5 gap-1.5"
+          className="w-[68px] shrink-0 bg-[#18191e] border-r border-[#262933] flex flex-col items-center py-2.5 gap-1.5"
         >
           {(
             [
               { id: 'media', label: 'Media', icon: Film },
+              { id: 'slideshow', label: 'Slideshow', icon: Images },
               { id: 'captions', label: 'Captions', icon: Captions },
               { id: 'music', label: 'Music', icon: Music },
               { id: 'effects', label: 'Effects', icon: Sparkles },
@@ -233,7 +235,7 @@ export const SimpleWorkspace: React.FC<SimpleWorkspaceProps> = ({
                 key={id}
                 type="button"
                 onClick={() => setLeftTab(id)}
-                className={`relative w-12 py-2 rounded-lg flex flex-col items-center gap-1 text-[10px] font-medium transition-colors ${
+                className={`relative w-[58px] py-2 rounded-lg flex flex-col items-center gap-1 text-[9.5px] leading-tight font-medium transition-colors ${
                   active
                     ? 'bg-[#252833] text-white'
                     : 'text-[#8e95a6] hover:text-white hover:bg-[#20222b]'
@@ -249,12 +251,12 @@ export const SimpleWorkspace: React.FC<SimpleWorkspaceProps> = ({
           })}
         </nav>
 
-        {/* Left Media / Captions / Music / Effects Drawer + AI Tools */}
-        <aside className="w-[300px] lg:w-[330px] shrink-0 bg-[#1c1e24] border-r border-[#272a35] flex flex-col min-h-0 overflow-hidden">
+        {/* Left Media / Slideshow / Captions / Music / Effects Drawer + AI Tools */}
+        <aside className="w-[300px] lg:w-[336px] shrink-0 bg-[#1c1e24] border-r border-[#272a35] flex flex-col min-h-0 overflow-hidden">
           {/* Sub-tabs header matching reference 1 */}
           <div className="flex items-center justify-between px-3 pt-2.5 pb-2 border-b border-[#272b36]">
-            <div className="flex items-center gap-3">
-              {(['media', 'captions', 'music', 'effects'] as const).map((t) => (
+            <div className="flex items-center gap-2.5 overflow-x-auto">
+              {(['media', 'slideshow', 'captions', 'music', 'effects'] as const).map((t) => (
                 <button
                   key={t}
                   type="button"
@@ -271,14 +273,14 @@ export const SimpleWorkspace: React.FC<SimpleWorkspaceProps> = ({
             </div>
             <label
               title="Import local video, image, or audio file"
-              className="p-1.5 rounded-md bg-[#272b37] hover:bg-[#323848] text-[#d8dce8] cursor-pointer transition-colors"
+              className="p-1.5 rounded-md bg-[#272b37] hover:bg-[#323848] text-[#d8dce8] cursor-pointer transition-colors shrink-0 ml-1"
             >
               <Upload className="w-3.5 h-3.5" />
               <input
                 type="file"
                 accept="video/*,audio/*,image/*"
                 multiple
-                onChange={(e) => onImportFiles(e.target.files)}
+                onChange={(e) => void onImportFiles(e.target.files)}
                 className="hidden"
                 aria-label="Import media files"
               />
@@ -287,6 +289,15 @@ export const SimpleWorkspace: React.FC<SimpleWorkspaceProps> = ({
 
           {/* Drawer Content */}
           <div className="flex-1 overflow-y-auto p-3 space-y-4 min-h-0">
+            {leftTab === 'slideshow' && (
+              <SlideshowCreator
+                timeline={timeline}
+                onDispatch={onDispatch}
+                onImportFiles={onImportFiles}
+                onOpenExport={onOpenExport}
+              />
+            )}
+
             {leftTab === 'media' && (
               <div className="grid grid-cols-3 gap-2">
                 {videoMedia.map((m) => {
@@ -424,37 +435,14 @@ export const SimpleWorkspace: React.FC<SimpleWorkspaceProps> = ({
             )}
 
             {leftTab === 'effects' && (
-              <div className="space-y-2">
-                <p className="text-[11px] text-[#959eb2]">
-                  Style presets apply non-destructively to the Simple modifier layer without erasing Pro color grades or keyframes.
-                </p>
-                {STYLE_PRESETS.map((preset) => {
-                  const isActive = activeClipSimple?.stylePreset === preset.id;
-                  return (
-                    <button
-                      key={preset.name}
-                      type="button"
-                      disabled={!activeClip}
-                      onClick={() =>
-                        activeClip &&
-                        onDispatch({
-                          type: 'UPDATE_SIMPLE_MACRO',
-                          clipId: activeClip.id,
-                          modifiers: { stylePreset: preset.id },
-                        })
-                      }
-                      className={`w-full text-left rounded-lg border p-2.5 transition-colors ${
-                        isActive
-                          ? 'bg-blue-600/20 border-blue-500 text-white'
-                          : 'bg-[#232630] border-[#2e3342] text-[#d2d7e3] hover:border-[#434b60]'
-                      }`}
-                    >
-                      <div className="text-xs font-semibold">{preset.name}</div>
-                      <div className="text-[10px] text-[#8f98ab]">{preset.desc}</div>
-                    </button>
-                  );
-                })}
-              </div>
+              <PresetEffectsStudio
+                timeline={timeline}
+                activeClip={activeClip}
+                playheadFrame={playheadFrame}
+                copiedAttributes={copiedAttributes}
+                onCopyAttributes={onCopyAttributes}
+                onDispatch={onDispatch}
+              />
             )}
 
             {/* AI Tools Section (matching reference 1 bottom-left) */}
