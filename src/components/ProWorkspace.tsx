@@ -11,6 +11,7 @@ import {
   Folder,
   Gauge,
   Grid,
+  Keyboard,
   Link2,
   List,
   Lock,
@@ -34,6 +35,7 @@ import {
   Volume2,
   VolumeX,
   Wand2,
+  X,
 } from 'lucide-react';
 import { SilenceRegion } from '../core/adapters';
 import { ClipAttributeSnapshot, EditCommand } from '../core/commandStore';
@@ -51,6 +53,7 @@ import {
   getTimelineTracks,
   getTrackLayout,
 } from '../core/otioSchema';
+import { SHORTCUT_PROFILES, ShortcutProfileId } from '../core/presetRegistry';
 import { rationalTime, toTimecode } from '../core/rationalTime';
 import { aiAccelerator } from '../engine/aiAccelerator';
 import { getMediaThumbnailDataUrl, renderMediaFrameToCanvas } from '../engine/syntheticFootage';
@@ -130,6 +133,7 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
   const [toolFeedback, setToolFeedback] = useState<string | null>(null);
   const [silenceThresholdDb, setSilenceThresholdDb] = useState<number>(-26);
   const [detectedSilences, setDetectedSilences] = useState<SilenceRegion[]>([]);
+  const [showKeymapSheet, setShowKeymapSheet] = useState(false);
 
   const sourceCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const rulerRef = useRef<HTMLDivElement | null>(null);
@@ -317,19 +321,24 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
 
   const playheadPx = (playheadFrame / fps) * zoomPxPerSec;
 
+  const shortcutProfileId = (timeline.metadata['ntkcutstudio.shortcutProfile'] ||
+    'default') as ShortcutProfileId;
+  const activeShortcutProfile = SHORTCUT_PROFILES[shortcutProfileId] || SHORTCUT_PROFILES.default;
+  const activeBindings = activeShortcutProfile.bindings;
+
   const EDIT_TOOLS: Array<{
     id: ProEditTool;
     label: string;
     shortcut: string;
     icon: React.FC<{ className?: string }>;
   }> = [
-    { id: 'select', label: 'Select', shortcut: 'V', icon: MousePointer2 },
-    { id: 'blade', label: 'Blade', shortcut: 'B', icon: Scissors },
-    { id: 'ripple', label: 'Ripple Trim', shortcut: 'T', icon: MoveHorizontal },
-    { id: 'roll', label: 'Roll Trim', shortcut: 'R', icon: ArrowLeftRight },
-    { id: 'slip', label: 'Slip Tool', shortcut: 'Y', icon: SlidersHorizontal },
-    { id: 'slide', label: 'Slide Tool', shortcut: 'U', icon: CornerDownRight },
-    { id: 'rate', label: 'Rate Stretch', shortcut: 'X', icon: Gauge },
+    { id: 'select', label: 'Select', shortcut: activeBindings.selectTool, icon: MousePointer2 },
+    { id: 'blade', label: 'Blade', shortcut: activeBindings.bladeTool, icon: Scissors },
+    { id: 'ripple', label: 'Ripple Trim', shortcut: activeBindings.rippleTool, icon: MoveHorizontal },
+    { id: 'roll', label: 'Roll Trim', shortcut: activeBindings.rollTool, icon: ArrowLeftRight },
+    { id: 'slip', label: 'Slip Tool', shortcut: activeBindings.slipTool, icon: SlidersHorizontal },
+    { id: 'slide', label: 'Slide Tool', shortcut: activeBindings.slideTool, icon: CornerDownRight },
+    { id: 'rate', label: 'Rate Stretch', shortcut: activeBindings.rateTool, icon: Gauge },
   ];
 
   return (
@@ -1639,7 +1648,9 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
             }}
             className="px-2.5 py-1 rounded-md flex flex-col items-center justify-center gap-0.5 text-[#aeb7ca] hover:bg-[#252a38] hover:text-white whitespace-nowrap shrink-0"
           >
-            <span className="text-[10px] font-mono-tabular font-semibold">Shift+B</span>
+            <span className="text-[10px] font-mono-tabular font-semibold">
+              {activeBindings.razorAll}
+            </span>
             <span className="text-[10px] leading-none">Razor All</span>
           </button>
 
@@ -1694,8 +1705,93 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
             <Link2 className="w-3.5 h-3.5" />
             <span className="text-[10px] leading-none">Link Selection</span>
           </button>
+
+          <div className="h-7 w-px bg-[#2c3242] mx-1.5" />
+
+          {/* Pro Keymap Profile Switcher & Shortcut Reference */}
+          <div className="flex items-center gap-1.5 shrink-0">
+            <select
+              aria-label="Keymap Profile"
+              value={shortcutProfileId}
+              onChange={(e) => {
+                const nextProfile = e.target.value as ShortcutProfileId;
+                onDispatch({ type: 'SET_SHORTCUT_PROFILE', profile: nextProfile });
+                setToolFeedback(`Keymap switched to ${SHORTCUT_PROFILES[nextProfile].name}`);
+              }}
+              className="h-7 rounded-md bg-[#12151d] border border-[#2b3242] px-2 text-[10px] font-medium text-[#d4dceb] hover:border-[#3e4860] focus:outline-none focus:border-blue-500"
+            >
+              {(Object.keys(SHORTCUT_PROFILES) as ShortcutProfileId[]).map((pid) => (
+                <option key={pid} value={pid}>
+                  {SHORTCUT_PROFILES[pid].name}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              aria-label="Keyboard Shortcuts Reference"
+              aria-expanded={showKeymapSheet}
+              onClick={() => setShowKeymapSheet((prev) => !prev)}
+              className={`h-7 px-2 rounded-md border flex items-center gap-1 text-[10px] font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                showKeymapSheet
+                  ? 'bg-blue-600/25 border-blue-500/50 text-blue-300'
+                  : 'bg-[#12151d] border-[#2b3242] text-[#aeb7ca] hover:text-white hover:bg-[#252a38]'
+              }`}
+            >
+              <Keyboard className="w-3.5 h-3.5" />
+              <span>Keys</span>
+            </button>
+          </div>
         </div>
       </div>
+
+      {/* Compact Keyboard Shortcuts Reference Dialog */}
+      {showKeymapSheet && (
+        <div
+          role="dialog"
+          aria-label="Active Keymap Reference"
+          className="fixed bottom-3 right-3 z-40 w-80 rounded-xl border border-[#323a4f] bg-[#161a23]/95 backdrop-blur-md shadow-2xl p-3.5 text-[11px]"
+        >
+          <div className="flex items-center justify-between pb-2 mb-2 border-b border-[#262c3a]">
+            <div>
+              <div className="font-semibold text-white">{activeShortcutProfile.name}</div>
+              <div className="text-[10px] text-[#8f99ad]">{activeShortcutProfile.description}</div>
+            </div>
+            <button
+              type="button"
+              aria-label="Close shortcuts reference"
+              onClick={() => setShowKeymapSheet(false)}
+              className="p-1 rounded hover:bg-[#252b39] text-[#98a2b8] hover:text-white"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <div className="grid grid-cols-2 gap-x-3 gap-y-1.5">
+            {(
+              [
+                ['Select Tool', activeBindings.selectTool],
+                ['Blade / Razor', activeBindings.bladeTool],
+                ['Razor All', activeBindings.razorAll],
+                ['Ripple Trim', activeBindings.rippleTool],
+                ['Roll Trim', activeBindings.rollTool],
+                ['Slip / Slide', `${activeBindings.slipTool} / ${activeBindings.slideTool}`],
+                ['Rate Stretch', activeBindings.rateTool],
+                ['Add Marker', activeBindings.addMarker],
+                ['Play / Pause', activeBindings.playPause],
+                ['Default Dissolve', activeBindings.applyDefaultTransition],
+                ['Copy FX', activeBindings.copyAttributes],
+                ['Paste FX', activeBindings.pasteAttributes],
+              ] as Array<[string, string]>
+            ).map(([action, keyLabel]) => (
+              <div key={action} className="flex items-center justify-between gap-1.5">
+                <span className="text-[#a4adc0] truncate">{action}</span>
+                <kbd className="px-1.5 py-0.5 rounded bg-[#232938] border border-[#343c52] font-mono-tabular text-[10px] text-blue-200 shrink-0">
+                  {keyLabel}
+                </kbd>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* LOWER SPLIT: Multi-Track Timeline (Left) + Multi-Channel Audio Mixer (Right) */}
       <div className="h-[255px] shrink-0 flex min-h-0 overflow-hidden">

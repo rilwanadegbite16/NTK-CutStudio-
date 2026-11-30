@@ -166,6 +166,17 @@ export interface ExportOptions {
   forceFullResolutionSources: true;
 }
 
+export interface ExportResolvedFormat {
+  requestedContainer: 'mp4' | 'webm';
+  resolvedContainer: 'mp4' | 'webm';
+  videoCodecLabel: string;
+  audioCodecLabel: string;
+  muxerEngine: string;
+  fileExtension: 'mp4' | 'webm';
+  fallbackOccurred: boolean;
+  fallbackReason: string | null;
+}
+
 export interface ExportProgress {
   phase: 'preparing' | 'encoding' | 'muxing' | 'completed' | 'cancelled' | 'error';
   currentFrame: number;
@@ -173,6 +184,8 @@ export interface ExportProgress {
   percent: number;
   encodedBytes: number;
   message: string;
+  /** Resolved container/codec details surfaced to the user whenever encoding initializes or falls back */
+  resolvedFormat?: ExportResolvedFormat;
 }
 
 export interface MediaExporter<

@@ -142,12 +142,14 @@ export function parseCubeLut(
 }
 
 function clamp01(v: number): number {
+  if (!Number.isFinite(v)) return 0;
   return v < 0 ? 0 : v > 1 ? 1 : v;
 }
 
 /**
  * Sample a 1D or 3D `.cube` LUT using exact linear / trilinear interpolation.
- * Input & output RGB are normalized [0..1].
+ * Safely normalizes log/HDR domains (`domainMin`..`domainMax`) and guards against
+ * NaN/Infinity or out-of-range values to prevent clipping artifacts.
  */
 export function sampleCubeLut(
   lut: CubeLutData,
@@ -155,17 +157,21 @@ export function sampleCubeLut(
   gIn: number,
   bIn: number
 ): [number, number, number] {
+  const safeR = Number.isFinite(rIn) ? rIn : 0;
+  const safeG = Number.isFinite(gIn) ? gIn : 0;
+  const safeB = Number.isFinite(bIn) ? bIn : 0;
+
   const rNorm = clamp01(
-    (rIn - lut.domainMin[0]) / Math.max(1e-6, lut.domainMax[0] - lut.domainMin[0])
+    (safeR - lut.domainMin[0]) / Math.max(1e-6, lut.domainMax[0] - lut.domainMin[0])
   );
   const gNorm = clamp01(
-    (gIn - lut.domainMin[1]) / Math.max(1e-6, lut.domainMax[1] - lut.domainMin[1])
+    (safeG - lut.domainMin[1]) / Math.max(1e-6, lut.domainMax[1] - lut.domainMin[1])
   );
   const bNorm = clamp01(
-    (bIn - lut.domainMin[2]) / Math.max(1e-6, lut.domainMax[2] - lut.domainMin[2])
+    (safeB - lut.domainMin[2]) / Math.max(1e-6, lut.domainMax[2] - lut.domainMin[2])
   );
 
-  const n = lut.size;
+  const n = Math.max(2, lut.size);
   const maxIdx = n - 1;
 
   if (lut.dimension === '1D') {
@@ -174,7 +180,9 @@ export function sampleCubeLut(
       const i0 = Math.floor(f);
       const i1 = Math.min(maxIdx, i0 + 1);
       const t = f - i0;
-      return lut.table[i0 * 3 + ch] * (1 - t) + lut.table[i1 * 3 + ch] * t;
+      const v0 = lut.table[i0 * 3 + ch] ?? val;
+      const v1 = lut.table[i1 * 3 + ch] ?? val;
+      return clamp01(v0 * (1 - t) + v1 * t);
     };
     return [sample1D(rNorm, 0), sample1D(gNorm, 1), sample1D(bNorm, 2)];
   }
@@ -207,10 +215,10 @@ export function sampleCubeLut(
 
   const out: [number, number, number] = [0, 0, 0];
   for (let ch = 0; ch < 3; ch++) {
-    const c00 = lut.table[c000 + ch] * (1 - dr) + lut.table[c100 + ch] * dr;
-    const c10 = lut.table[c010 + ch] * (1 - dr) + lut.table[c110 + ch] * dr;
-    const c01 = lut.table[c001 + ch] * (1 - dr) + lut.table[c101 + ch] * dr;
-    const c11 = lut.table[c011 + ch] * (1 - dr) + lut.table[c111 + ch] * dr;
+    const c00 = (lut.table[c000 + ch] ?? 0) * (1 - dr) + (lut.table[c100 + ch] ?? 0) * dr;
+    const c10 = (lut.table[c010 + ch] ?? 0) * (1 - dr) + (lut.table[c110 + ch] ?? 0) * dr;
+    const c01 = (lut.table[c001 + ch] ?? 0) * (1 - dr) + (lut.table[c101 + ch] ?? 0) * dr;
+    const c11 = (lut.table[c011 + ch] ?? 0) * (1 - dr) + (lut.table[c111 + ch] ?? 0) * dr;
     const c0 = c00 * (1 - dg) + c10 * dg;
     const c1 = c01 * (1 - dg) + c11 * dg;
     out[ch] = clamp01(c0 * (1 - db) + c1 * db);
@@ -258,15 +266,21 @@ export function buildBuiltIn3dLut(
           go = clamp01(g * 1.03 + 0.015);
           bo = clamp01(b * 1.02 + 0.022);
         } else if (style === 'bleach-bypass') {
-          // Desaturated high-contrast metallic silver retention
+          // Desaturated high-contrast metallic silver retention with smooth sigmoid shoulder/toe roll-off
+          // (prevents hard shadow crush / highlight clipping & 8-bit banding)
           const mix = 0.52;
           const cr = r * (1 - mix) + luma * mix;
           const cg = g * (1 - mix) + luma * mix;
           const cb = b * (1 - mix) + luma * mix;
-          const contrast = (v: number) => clamp01((v - 0.5) * 1.32 + 0.5);
-          ro = contrast(cr);
-          go = contrast(cg);
-          bo = contrast(cb * 1.03);
+          const softContrast = (v: number) => {
+            const x = clamp01(v);
+            // Smooth cubic S-curve blended with linear contrast so extremes roll off monotonically
+            const s = x * x * (3 - 2 * x);
+            return clamp01(x * 0.35 + s * 0.65);
+          };
+          ro = softContrast(cr);
+          go = softContrast(cg);
+          bo = clamp01(softContrast(cb) * 1.02);
         }
 
         table.push(ro, go, bo);

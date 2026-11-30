@@ -62,8 +62,9 @@ export class BrowserGpuCompositor implements GpuCompositor<HTMLCanvasElement, Br
   private glProgram: WebGLProgram | null = null;
   private glTex: WebGLTexture | null = null;
   private glVao: WebGLVertexArrayObject | null = null;
+  private glVbo: WebGLBuffer | null = null;
 
-  // WebGPU state
+  // WebGPU state (cached across frames to avoid per-frame texture/bindGroup leaks)
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private gpuDevice: any = null;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -77,6 +78,13 @@ export class BrowserGpuCompositor implements GpuCompositor<HTMLCanvasElement, Br
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private gpuLut3dTexture: any = null;
   private gpuLut3dCacheKey: string = '';
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private gpuFrameTexture: any = null;
+  private gpuFrameTexWidth = 0;
+  private gpuFrameTexHeight = 0;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private gpuBindGroup: any = null;
+  private gpuBindGroupKey = '';
 
   private renderWidth = 960;
   private renderHeight = 540;
@@ -85,7 +93,74 @@ export class BrowserGpuCompositor implements GpuCompositor<HTMLCanvasElement, Br
   private lutScratchCtx: CanvasRenderingContext2D | null = null;
   private maskScratch: HTMLCanvasElement | null = null;
   private maskScratchCtx: CanvasRenderingContext2D | null = null;
+  private scopeCanvas: HTMLCanvasElement | null = null;
+  private scopeCtx: CanvasRenderingContext2D | null = null;
   private frameCounter = 0;
+
+  private releaseWebGpuResources(): void {
+    try {
+      this.gpuFrameTexture?.destroy?.();
+    } catch { /* noop */ }
+    try {
+      this.gpuLut3dTexture?.destroy?.();
+    } catch { /* noop */ }
+    try {
+      this.gpuUniformBuffer?.destroy?.();
+    } catch { /* noop */ }
+    this.gpuFrameTexture = null;
+    this.gpuFrameTexWidth = 0;
+    this.gpuFrameTexHeight = 0;
+    this.gpuBindGroup = null;
+    this.gpuBindGroupKey = '';
+    this.gpuLut3dTexture = null;
+    this.gpuLut3dCacheKey = '';
+    this.gpuUniformBuffer = null;
+    this.gpuPipeline = null;
+    this.gpuSampler = null;
+    this.gpuContext = null;
+    this.gpuDevice = null;
+  }
+
+  private ensureWebGpuFrameResources(
+    w: number,
+    h: number,
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    lutTex: any
+  ): { tex: unknown; bindGroup: unknown } | null {
+    if (!this.gpuDevice || !this.gpuPipeline || !this.gpuSampler || !this.gpuUniformBuffer || !lutTex) {
+      return null;
+    }
+    if (!this.gpuFrameTexture || this.gpuFrameTexWidth !== w || this.gpuFrameTexHeight !== h) {
+      try {
+        this.gpuFrameTexture?.destroy?.();
+      } catch { /* noop */ }
+      this.gpuFrameTexture = this.gpuDevice.createTexture({
+        size: [w, h, 1],
+        format: 'rgba8unorm',
+        usage: 0x04 | 0x02 | 0x10, // TEXTURE_BINDING | COPY_DST | RENDER_ATTACHMENT
+      });
+      this.gpuFrameTexWidth = w;
+      this.gpuFrameTexHeight = h;
+      this.gpuBindGroup = null;
+      this.gpuBindGroupKey = '';
+    }
+
+    const bgKey = `${w}x${h}:${this.gpuLut3dCacheKey}`;
+    if (!this.gpuBindGroup || this.gpuBindGroupKey !== bgKey) {
+      this.gpuBindGroup = this.gpuDevice.createBindGroup({
+        layout: this.gpuPipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: this.gpuSampler },
+          { binding: 1, resource: this.gpuFrameTexture.createView() },
+          { binding: 2, resource: lutTex.createView({ dimension: '3d' }) },
+          { binding: 3, resource: { buffer: this.gpuUniformBuffer } },
+        ],
+      });
+      this.gpuBindGroupKey = bgKey;
+    }
+
+    return { tex: this.gpuFrameTexture, bindGroup: this.gpuBindGroup };
+  }
 
   private ensureWebGpuLutTexture(lut: CubeLutData | null): unknown {
     if (!this.gpuDevice) return null;
@@ -286,6 +361,16 @@ export class BrowserGpuCompositor implements GpuCompositor<HTMLCanvasElement, Br
               usage: 0x0040 | 0x0008, // UNIFORM | COPY_DST
             });
             this.ensureWebGpuLutTexture(null);
+            // Recover gracefully to Canvas2D if the GPU device is lost (e.g., tab backgrounded or driver reset)
+            device.lost?.then?.(() => {
+              if (this.gpuDevice === device) {
+                this.releaseWebGpuResources();
+                if (this.canvas && !this.ctx2d) {
+                  this.ctx2d = this.canvas.getContext('2d', { willReadFrequently: true });
+                }
+                this.backend = 'canvas2d';
+              }
+            });
             this.backend = 'webgpu';
             return 'webgpu';
           }
@@ -361,6 +446,7 @@ export class BrowserGpuCompositor implements GpuCompositor<HTMLCanvasElement, Br
               this.gl = gl;
               this.glProgram = prog;
               this.glVao = vao;
+              this.glVbo = vbo;
               this.glTex = tex;
               this.backend = 'webgl2';
               return 'webgl2';
@@ -923,19 +1009,19 @@ export class BrowserGpuCompositor implements GpuCompositor<HTMLCanvasElement, Br
 
     if (this.backend === 'webgpu' && this.gpuDevice && this.gpuContext && this.gpuPipeline) {
       try {
-        const tex = this.gpuDevice.createTexture({
-          size: [w, h, 1],
-          format: 'rgba8unorm',
-          usage: 0x04 | 0x02 | 0x10, // TEXTURE_BINDING | COPY_DST | RENDER_ATTACHMENT
-        });
-        this.gpuDevice.queue.copyExternalImageToTexture(
-          { source: this.offscreenCompose },
-          { texture: tex },
-          [w, h]
-        );
         const activeLut = activePostFxLayer?.activeLut ?? null;
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         const lutTex = this.ensureWebGpuLutTexture(activeLut ? activeLut.lut : null) as any;
+        const gpuRes = this.ensureWebGpuFrameResources(w, h, lutTex);
+        if (!gpuRes) {
+          throw new Error('WebGPU frame resources unavailable');
+        }
+
+        this.gpuDevice.queue.copyExternalImageToTexture(
+          { source: this.offscreenCompose },
+          { texture: gpuRes.tex },
+          [w, h]
+        );
 
         const trCode =
           activeTransitionFx?.type === 'Dip_To_Black'
@@ -975,16 +1061,6 @@ export class BrowserGpuCompositor implements GpuCompositor<HTMLCanvasElement, Br
         });
         this.gpuDevice.queue.writeBuffer(this.gpuUniformBuffer, 0, uniforms);
 
-        const bindGroup = this.gpuDevice.createBindGroup({
-          layout: this.gpuPipeline.getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: this.gpuSampler },
-            { binding: 1, resource: tex.createView() },
-            { binding: 2, resource: lutTex.createView({ dimension: '3d' }) },
-            { binding: 3, resource: { buffer: this.gpuUniformBuffer } },
-          ],
-        });
-
         const encoder = this.gpuDevice.createCommandEncoder();
         const pass = encoder.beginRenderPass({
           colorAttachments: [
@@ -997,14 +1073,18 @@ export class BrowserGpuCompositor implements GpuCompositor<HTMLCanvasElement, Br
           ],
         });
         pass.setPipeline(this.gpuPipeline);
-        pass.setBindGroup(0, bindGroup);
+        pass.setBindGroup(0, gpuRes.bindGroup);
         pass.draw(6);
         pass.end();
         this.gpuDevice.queue.submit([encoder.finish()]);
-        tex.destroy();
         return;
       } catch {
-        // Fall through cleanly if GPU device lost
+        // Downgrade cleanly if WebGPU device was lost mid-frame
+        this.releaseWebGpuResources();
+        if (this.canvas && !this.ctx2d) {
+          this.ctx2d = this.canvas.getContext('2d', { willReadFrequently: true });
+        }
+        this.backend = 'canvas2d';
       }
     }
 
@@ -1039,13 +1119,15 @@ export class BrowserGpuCompositor implements GpuCompositor<HTMLCanvasElement, Br
     try {
       const sw = 120;
       const sh = 68;
-      const sampleCanvas = document.createElement('canvas');
-      sampleCanvas.width = sw;
-      sampleCanvas.height = sh;
-      const sctx = sampleCanvas.getContext('2d');
-      if (!sctx) return null;
-      sctx.drawImage(this.offscreenCompose, 0, 0, sw, sh);
-      return sctx.getImageData(0, 0, sw, sh).data;
+      if (!this.scopeCanvas) {
+        this.scopeCanvas = document.createElement('canvas');
+        this.scopeCanvas.width = sw;
+        this.scopeCanvas.height = sh;
+        this.scopeCtx = this.scopeCanvas.getContext('2d', { willReadFrequently: true });
+      }
+      if (!this.scopeCtx) return null;
+      this.scopeCtx.drawImage(this.offscreenCompose, 0, 0, sw, sh);
+      return this.scopeCtx.getImageData(0, 0, sw, sh).data;
     } catch {
       return null;
     }
@@ -1056,13 +1138,31 @@ export class BrowserGpuCompositor implements GpuCompositor<HTMLCanvasElement, Br
   }
 
   dispose(): void {
-    if (this.gl && this.glTex) {
-      this.gl.deleteTexture(this.glTex);
+    if (this.gl) {
+      if (this.glTex) this.gl.deleteTexture(this.glTex);
+      if (this.glVbo) this.gl.deleteBuffer(this.glVbo);
+      if (this.glVao) this.gl.deleteVertexArray(this.glVao);
+      if (this.glProgram) this.gl.deleteProgram(this.glProgram);
     }
-    this.gpuDevice?.destroy?.();
+    try {
+      this.gpuDevice?.destroy?.();
+    } catch { /* noop */ }
+    this.releaseWebGpuResources();
     this.canvas = null;
     this.ctx2d = null;
     this.gl = null;
-    this.gpuDevice = null;
+    this.glTex = null;
+    this.glVbo = null;
+    this.glVao = null;
+    this.glProgram = null;
+    this.offscreenCompose = null;
+    this.offscreenCtx = null;
+    this.grainTile = null;
+    this.lutScratch = null;
+    this.lutScratchCtx = null;
+    this.maskScratch = null;
+    this.maskScratchCtx = null;
+    this.scopeCanvas = null;
+    this.scopeCtx = null;
   }
 }

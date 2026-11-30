@@ -1,17 +1,133 @@
 /**
- * Working MP4/WebM Export Pipeline using WebCodecs Worker (`VideoEncoder` + EBML muxer)
- * with automatic `MediaRecorder` fallback, progress reporting, cancellation via AbortSignal,
+ * Working MP4/WebM Export Pipeline using WebCodecs Worker (`VideoEncoder` + `AudioEncoder` +
+ * `mp4-muxer` / `webm-muxer`) with explicit `isConfigSupported()` capability probing,
+ * transparent codec/container fallback reporting, abort-safe worker messaging (zero hung promises),
+ * audio backpressure ACK, deterministic `ImageBitmap` cleanup, automatic `MediaRecorder` fallback,
  * and guaranteed full-resolution source rendering even when Proxy Mode is active.
  */
 
-import { ExportOptions, ExportProgress, MediaExporter } from '../core/adapters';
+import { ExportOptions, ExportProgress, ExportResolvedFormat, MediaExporter } from '../core/adapters';
+import {
+  AUDIO_CODEC_PROBE_ORDER,
+  CodecSupportMatrix,
+  ExportContainer,
+  ResolvedExportPlan,
+  VIDEO_CODEC_PROBE_ORDER,
+  VideoCodecCandidate,
+  resolveExportPlan,
+  resolveMediaRecorderFallbackPlan,
+} from '../core/codecNegotiation';
 import { OtioTimeline, getTimelineDuration } from '../core/otioSchema';
 import { renderOfflineAudioMixdown } from './audioEngine';
 import { buildCompositorLayersAtFrame } from './frameEvaluator';
 import { BrowserGpuCompositor } from './gpuCompositor';
 
+function toProgressFormat(plan: ResolvedExportPlan): ExportResolvedFormat {
+  return {
+    requestedContainer: plan.requestedContainer,
+    resolvedContainer: plan.resolvedContainer,
+    videoCodecLabel: plan.videoCodecLabel,
+    audioCodecLabel: plan.audioCodecLabel,
+    muxerEngine: plan.muxerEngine,
+    fileExtension: plan.fileExtension,
+    fallbackOccurred: plan.fallbackOccurred,
+    fallbackReason: plan.fallbackReason,
+  };
+}
+
+function chooseMediaRecorderMime(requestedContainer: ExportContainer): string {
+  if (typeof MediaRecorder === 'undefined') return '';
+  const candidates =
+    requestedContainer === 'mp4'
+      ? ['video/mp4', 'video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm']
+      : ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
+  return candidates.find((m) => MediaRecorder.isTypeSupported(m)) || '';
+}
+
+/**
+ * Proactively probe browser WebCodecs (`VideoEncoder` + `AudioEncoder`) support
+ * and resolve the exact output container/codecs before starting an export so
+ * `ExportModal` can surface clear format/fallback details upfront.
+ */
+export async function probeBrowserExportPlan(
+  requestedContainer: ExportContainer,
+  width: number,
+  height: number,
+  fps: number,
+  bitrateBps: number,
+  includeAudio = true,
+  audioBitrateBps = 192_000
+): Promise<ResolvedExportPlan> {
+  const hasVideo = typeof VideoEncoder !== 'undefined';
+  const hasAudio = typeof AudioEncoder !== 'undefined';
+
+  if (hasVideo) {
+    const uniqueVideoCodecs = Array.from(
+      new Set<VideoCodecCandidate>([
+        ...VIDEO_CODEC_PROBE_ORDER.mp4,
+        ...VIDEO_CODEC_PROBE_ORDER.webm,
+      ])
+    );
+
+    const videoSupport: Partial<Record<VideoCodecCandidate, boolean>> = {};
+    await Promise.all(
+      uniqueVideoCodecs.map(async (codec) => {
+        try {
+          const res = await VideoEncoder.isConfigSupported({
+            codec,
+            width,
+            height,
+            bitrate: bitrateBps,
+            framerate: fps,
+          });
+          videoSupport[codec] = Boolean(res.supported);
+        } catch {
+          videoSupport[codec] = false;
+        }
+      })
+    );
+
+    const audioSupport: CodecSupportMatrix['audio'] = {};
+    if (hasAudio) {
+      await Promise.all(
+        AUDIO_CODEC_PROBE_ORDER.map(async (codec) => {
+          try {
+            const res = await AudioEncoder.isConfigSupported({
+              codec,
+              sampleRate: 48000,
+              numberOfChannels: 2,
+              bitrate: audioBitrateBps,
+            });
+            audioSupport[codec] = Boolean(res.supported);
+          } catch {
+            audioSupport[codec] = false;
+          }
+        })
+      );
+    }
+
+    const plan = resolveExportPlan(
+      requestedContainer,
+      {
+        video: videoSupport,
+        audio: audioSupport,
+        hasWebCodecsVideo: hasVideo,
+        hasWebCodecsAudio: hasAudio,
+      },
+      includeAudio
+    );
+    if (plan) return plan;
+  }
+
+  return resolveMediaRecorderFallbackPlan(
+    requestedContainer,
+    chooseMediaRecorderMime(requestedContainer)
+  );
+}
+
 export class BrowserMediaExporter implements MediaExporter<Blob, AbortSignal> {
   public backend: 'webcodecs-worker' | 'mediarecorder-fallback' = 'webcodecs-worker';
+  public lastResolvedPlan: ResolvedExportPlan | null = null;
 
   async exportTimeline(
     timeline: OtioTimeline,
@@ -29,7 +145,7 @@ export class BrowserMediaExporter implements MediaExporter<Blob, AbortSignal> {
       totalFrames,
       percent: 0,
       encodedBytes: 0,
-      message: 'Initializing full-resolution export pipeline (proxies bypassed)...',
+      message: 'Probing hardware codecs & initializing full-resolution export (proxies bypassed)...',
     });
 
     // Dedicated full-res export compositor (always bypasses proxy media!)
@@ -84,6 +200,9 @@ export class BrowserMediaExporter implements MediaExporter<Blob, AbortSignal> {
     if (typeof Worker === 'undefined' || typeof createImageBitmap === 'undefined') {
       return null;
     }
+    if (signal.aborted) {
+      throw new DOMException('Export cancelled', 'AbortError');
+    }
 
     let worker: Worker;
     try {
@@ -92,90 +211,118 @@ export class BrowserMediaExporter implements MediaExporter<Blob, AbortSignal> {
       return null;
     }
 
-    const abortHandler = () => {
-      worker.terminate();
-    };
-    signal.addEventListener('abort', abortHandler);
+    const includeAudio = !timeline.metadata['cutcraft.settings'].masterMuted;
 
-    try {
-      const initInfo = await new Promise<{
-        ready: boolean;
-        audioReady: boolean;
-        audioCodecLabel: string;
-        muxerEngine: string;
-        container: 'webm' | 'mp4';
-        codec: string;
-      }>((resolve) => {
-        const timer = setTimeout(
-          () =>
-            resolve({
-              ready: false,
-              audioReady: false,
-              audioCodecLabel: 'none',
-              muxerEngine: 'mp4-muxer',
-              container: options.container,
-              codec: options.videoCodec,
-            }),
-          3000
-        );
-        worker.onmessage = (e) => {
-          if (e.data?.type === 'ENCODE_READY') {
-            clearTimeout(timer);
-            resolve({
-              ready: true,
-              audioReady: Boolean(e.data.audioEncoderReady),
-              audioCodecLabel: e.data.audioCodecLabel || 'Opus',
-              muxerEngine: e.data.muxerEngine || 'mp4-muxer',
-              container: e.data.container || options.container,
-              codec: e.data.codec || options.videoCodec,
-            });
-          } else if (e.data?.type === 'ENCODE_UNSUPPORTED' || e.data?.type === 'ENCODE_ERROR') {
-            clearTimeout(timer);
-            resolve({
-              ready: false,
-              audioReady: false,
-              audioCodecLabel: 'none',
-              muxerEngine: 'mp4-muxer',
-              container: options.container,
-              codec: options.videoCodec,
-            });
+    // Abort-safe RPC helper: rejects pending worker promise immediately on signal abort,
+    // worker error, or timeout — preventing hung promises and leaked workers.
+    const awaitWorkerMessage = <T>(
+      predicate: (data: Record<string, unknown>) => T | undefined,
+      timeoutMs = 15000
+    ): Promise<T> => {
+      return new Promise<T>((resolve, reject) => {
+        if (signal.aborted) {
+          reject(new DOMException('Export cancelled', 'AbortError'));
+          return;
+        }
+        let settled = false;
+        const cleanup = () => {
+          clearTimeout(timer);
+          worker.onmessage = null;
+          worker.onerror = null;
+          signal.removeEventListener('abort', onAbort);
+        };
+        const finishResolve = (val: T) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(val);
+        };
+        const finishReject = (err: unknown) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(err);
+        };
+        const onAbort = () => {
+          worker.terminate();
+          finishReject(new DOMException('Export cancelled', 'AbortError'));
+        };
+        const timer = setTimeout(() => {
+          finishReject(new Error('Media worker timed out while encoding.'));
+        }, timeoutMs);
+
+        signal.addEventListener('abort', onAbort, { once: true });
+        worker.onerror = (ev) => {
+          finishReject(new Error(ev.message || 'Media worker crashed during export.'));
+        };
+        worker.onmessage = (ev: MessageEvent<Record<string, unknown>>) => {
+          const data = ev.data || {};
+          const matched = predicate(data);
+          if (matched !== undefined) {
+            finishResolve(matched);
+            return;
+          }
+          if (data.type === 'ENCODE_ERROR') {
+            finishReject(new Error(String(data.error || 'WebCodecs encoding failed.')));
           }
         };
-        worker.onerror = () => {
-          clearTimeout(timer);
-          resolve({
-            ready: false,
-            audioReady: false,
-            audioCodecLabel: 'none',
-            muxerEngine: 'mp4-muxer',
-            container: options.container,
-            codec: options.videoCodec,
-          });
-        };
-        worker.postMessage({
-          type: 'ENCODE_INIT',
-          width: options.width,
-          height: options.height,
-          fps: options.fps,
-          bitrate: options.videoBitrateBps,
-          codec: options.videoCodec,
-          container: options.container,
-          audioSampleRate: 48000,
-          audioChannels: 2,
-          audioBitrate: options.audioBitrateBps,
-        });
+      });
+    };
+
+    try {
+      const initPromise = awaitWorkerMessage<{
+        ready: boolean;
+        audioReady: boolean;
+        plan: ResolvedExportPlan | null;
+      }>((data) => {
+        if (data.type === 'ENCODE_READY') {
+          return {
+            ready: true,
+            audioReady: Boolean(data.audioEncoderReady),
+            plan: (data.resolvedPlan as ResolvedExportPlan) || null,
+          };
+        }
+        if (data.type === 'ENCODE_UNSUPPORTED') {
+          return { ready: false, audioReady: false, plan: null };
+        }
+        return undefined;
+      }, 4500);
+
+      worker.postMessage({
+        type: 'ENCODE_INIT',
+        width: options.width,
+        height: options.height,
+        fps: options.fps,
+        bitrate: options.videoBitrateBps,
+        codec: options.videoCodec,
+        container: options.container,
+        includeAudio,
+        audioSampleRate: 48000,
+        audioChannels: 2,
+        audioBitrate: options.audioBitrateBps,
       });
 
-      if (!initInfo.ready) {
-        worker.terminate();
+      let initInfo: { ready: boolean; audioReady: boolean; plan: ResolvedExportPlan | null };
+      try {
+        initInfo = await initPromise;
+      } catch (err) {
+        if ((err as Error)?.name === 'AbortError') throw err;
         return null;
       }
+
+      if (!initInfo.ready || !initInfo.plan) {
+        return null;
+      }
+
+      const plan = initInfo.plan;
+      this.lastResolvedPlan = plan;
+      const resolvedFormat = toProgressFormat(plan);
 
       const frameDurationUs = Math.round(1_000_000 / options.fps);
       let encodedBytes = 0;
 
-      // Render & encode frame-by-frame with backpressure
-      const step = totalFrames > 240 ? 2 : 1; // keep browser export responsive while staying exact
+      // Render & encode frame-by-frame with backpressure & deterministic ImageBitmap disposal
+      const step = totalFrames > 240 ? 2 : 1;
       for (let f = 0; f < totalFrames; f += step) {
         if (signal.aborted) {
           onProgress({
@@ -185,6 +332,7 @@ export class BrowserMediaExporter implements MediaExporter<Blob, AbortSignal> {
             percent: Math.round((f / totalFrames) * 100),
             encodedBytes,
             message: 'Export cancelled by user.',
+            resolvedFormat,
           });
           throw new DOMException('Export cancelled', 'AbortError');
         }
@@ -198,18 +346,23 @@ export class BrowserMediaExporter implements MediaExporter<Blob, AbortSignal> {
         compositor.renderFrame(layers);
 
         const sourceCanvas = compositor.getCompositeCanvas() || exportCanvas;
-        const bitmap = await createImageBitmap(sourceCanvas);
+        let bitmap: ImageBitmap | null = await createImageBitmap(sourceCanvas);
         const timestampUs = Math.round((f / options.fps) * 1_000_000);
 
-        await new Promise<void>((resolve, reject) => {
-          worker.onmessage = (ev) => {
-            if (ev.data?.type === 'ENCODE_ACK') {
-              encodedBytes = ev.data.encodedBytes || encodedBytes;
-              resolve();
-            } else if (ev.data?.type === 'ENCODE_ERROR') {
-              reject(new Error(ev.data.error));
-            }
-          };
+        if (signal.aborted) {
+          bitmap.close();
+          bitmap = null;
+          throw new DOMException('Export cancelled', 'AbortError');
+        }
+
+        const ackPromise = awaitWorkerMessage<number>((data) => {
+          if (data.type === 'ENCODE_ACK') {
+            return Number(data.encodedBytes || encodedBytes);
+          }
+          return undefined;
+        }, 12000);
+
+        try {
           worker.postMessage(
             {
               type: 'ENCODE_FRAME',
@@ -220,7 +373,13 @@ export class BrowserMediaExporter implements MediaExporter<Blob, AbortSignal> {
             },
             [bitmap]
           );
-        });
+          bitmap = null; // Ownership transferred to worker
+        } catch (postErr) {
+          if (bitmap) bitmap.close();
+          throw postErr;
+        }
+
+        encodedBytes = await ackPromise;
 
         const pct = Math.min(92, Math.round(((f + step) / totalFrames) * 92));
         onProgress({
@@ -229,19 +388,24 @@ export class BrowserMediaExporter implements MediaExporter<Blob, AbortSignal> {
           totalFrames,
           percent: pct,
           encodedBytes,
-          message: `Encoding frame ${Math.min(totalFrames, f + step)} / ${totalFrames} (${initInfo.codec})...`,
+          message: `Encoding frame ${Math.min(totalFrames, f + step)} / ${totalFrames} (${plan.videoCodecLabel})...`,
+          resolvedFormat,
         });
       }
 
-      // Render & encode real OfflineAudioContext DSP mixdown (EQ, Compressor, Reverb, Auto-Ducking, Audio_Sweep)
-      if (initInfo.audioReady && !timeline.metadata['cutcraft.settings'].masterMuted) {
+      // Render & encode real OfflineAudioContext DSP mixdown with worker backpressure ACKs
+      if (initInfo.audioReady && includeAudio) {
+        if (signal.aborted) {
+          throw new DOMException('Export cancelled', 'AbortError');
+        }
         onProgress({
           phase: 'encoding',
           currentFrame: totalFrames,
           totalFrames,
           percent: 94,
           encodedBytes,
-          message: `Rendering OfflineAudioContext DSP mixdown (${initInfo.audioCodecLabel} 48 kHz)...`,
+          message: `Rendering OfflineAudioContext DSP mixdown (${plan.audioCodecLabel} 48 kHz)...`,
+          resolvedFormat,
         });
         const sampleRate = 48000;
         const channels = 2;
@@ -262,6 +426,9 @@ export class BrowserMediaExporter implements MediaExporter<Blob, AbortSignal> {
           : null;
 
         for (let c = 0; c < totalChunks; c++) {
+          if (signal.aborted) {
+            throw new DOMException('Export cancelled', 'AbortError');
+          }
           const offset = c * chunkFrames;
           const count = Math.min(chunkFrames, totalSamples - offset);
           if (count <= 0) break;
@@ -273,6 +440,11 @@ export class BrowserMediaExporter implements MediaExporter<Blob, AbortSignal> {
             }
           }
           const t0 = offset / sampleRate;
+          const audioAck = awaitWorkerMessage<boolean>((data) => {
+            if (data.type === 'ENCODE_AUDIO_ACK') return true;
+            return undefined;
+          }, 8000);
+
           worker.postMessage(
             {
               type: 'ENCODE_AUDIO',
@@ -283,6 +455,7 @@ export class BrowserMediaExporter implements MediaExporter<Blob, AbortSignal> {
             },
             [pcm.buffer]
           );
+          await audioAck;
         }
       }
 
@@ -292,23 +465,22 @@ export class BrowserMediaExporter implements MediaExporter<Blob, AbortSignal> {
         totalFrames,
         percent: 98,
         encodedBytes,
-        message: `Muxing standards-compliant ${initInfo.container.toUpperCase()} (${initInfo.muxerEngine})...`,
+        message: `Muxing standards-compliant ${plan.resolvedContainer.toUpperCase()} (${plan.muxerEngine})...`,
+        resolvedFormat,
       });
 
-      const finalBlob = await new Promise<Blob>((resolve, reject) => {
-        worker.onmessage = (ev) => {
-          if (ev.data?.type === 'ENCODE_DONE') {
-            resolve(
-              new Blob([ev.data.buffer], {
-                type: ev.data.mimeType || (initInfo.container === 'mp4' ? 'video/mp4' : 'video/webm'),
-              })
-            );
-          } else if (ev.data?.type === 'ENCODE_ERROR') {
-            reject(new Error(ev.data.error));
-          }
-        };
-        worker.postMessage({ type: 'ENCODE_FINALIZE' });
-      });
+      const finalizePromise = awaitWorkerMessage<Blob>((data) => {
+        if (data.type === 'ENCODE_DONE') {
+          const buf = data.buffer as ArrayBuffer;
+          return new Blob([buf], {
+            type: String(data.mimeType || plan.mimeType),
+          });
+        }
+        return undefined;
+      }, 20000);
+
+      worker.postMessage({ type: 'ENCODE_FINALIZE' });
+      const finalBlob = await finalizePromise;
 
       onProgress({
         phase: 'completed',
@@ -316,12 +488,17 @@ export class BrowserMediaExporter implements MediaExporter<Blob, AbortSignal> {
         totalFrames,
         percent: 100,
         encodedBytes: finalBlob.size,
-        message: `Export complete (${(finalBlob.size / 1024).toFixed(1)} KB, ${initInfo.container.toUpperCase()} via ${initInfo.muxerEngine}${initInfo.audioReady ? ` + ${initInfo.audioCodecLabel} DSP Mixdown` : ''}, ${compositor.backend.toUpperCase()} Full-Res).`,
+        message: `Export complete (${(finalBlob.size / 1024).toFixed(1)} KB · ${plan.resolvedContainer.toUpperCase()} ${plan.videoCodecLabel} + ${plan.audioCodecLabel} · ${compositor.backend.toUpperCase()} Full-Res).`,
+        resolvedFormat,
       });
 
       return finalBlob;
     } finally {
-      signal.removeEventListener('abort', abortHandler);
+      try {
+        worker.postMessage({ type: 'DISPOSE' });
+      } catch {
+        // Worker already terminated
+      }
       worker.terminate();
     }
   }
@@ -335,21 +512,12 @@ export class BrowserMediaExporter implements MediaExporter<Blob, AbortSignal> {
     onProgress: (p: ExportProgress) => void,
     signal: AbortSignal
   ): Promise<Blob> {
-    const stream = exportCanvas.captureStream(options.fps);
-    const mimeCandidates =
-      options.container === 'mp4'
-        ? ['video/mp4', 'video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm']
-        : ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
-    const chosenMime =
-      typeof MediaRecorder !== 'undefined'
-        ? mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || ''
-        : '';
-
-    const chunks: Blob[] = [];
-    let encodedBytes = 0;
+    const chosenMime = chooseMediaRecorderMime(options.container);
+    const plan = resolveMediaRecorderFallbackPlan(options.container, chosenMime);
+    this.lastResolvedPlan = plan;
+    const resolvedFormat = toProgressFormat(plan);
 
     if (typeof MediaRecorder === 'undefined') {
-      // Deterministic frame-still fallback blob if browser has neither WebCodecs nor MediaRecorder
       const blob = await new Promise<Blob>((resolve) =>
         exportCanvas.toBlob((b) => resolve(b || new Blob()), 'image/jpeg', 0.92)
       );
@@ -359,10 +527,15 @@ export class BrowserMediaExporter implements MediaExporter<Blob, AbortSignal> {
         totalFrames,
         percent: 100,
         encodedBytes: blob.size,
-        message: 'Exported rendered master snapshot.',
+        message: 'Exported rendered master snapshot (WebCodecs & MediaRecorder unavailable).',
+        resolvedFormat,
       });
       return blob;
     }
+
+    const stream = exportCanvas.captureStream(options.fps);
+    const chunks: Blob[] = [];
+    let encodedBytes = 0;
 
     const recorder = new MediaRecorder(stream, chosenMime ? { mimeType: chosenMime } : undefined);
     recorder.ondataavailable = (e) => {
@@ -372,56 +545,66 @@ export class BrowserMediaExporter implements MediaExporter<Blob, AbortSignal> {
       }
     };
 
-    const donePromise = new Promise<Blob>((resolve) => {
+    const donePromise = new Promise<Blob>((resolve, reject) => {
       recorder.onstop = () => {
-        resolve(new Blob(chunks, { type: chosenMime || 'video/webm' }));
+        resolve(new Blob(chunks, { type: plan.mimeType }));
+      };
+      recorder.onerror = () => {
+        reject(new Error('MediaRecorder encountered an encoding error.'));
       };
     });
 
-    recorder.start(200);
-    const step = Math.max(1, Math.floor(totalFrames / 60));
+    try {
+      recorder.start(200);
+      const step = Math.max(1, Math.floor(totalFrames / 60));
 
-    for (let f = 0; f < totalFrames; f += step) {
-      if (signal.aborted) {
-        recorder.stop();
-        onProgress({
-          phase: 'cancelled',
-          currentFrame: f,
-          totalFrames,
-          percent: Math.round((f / totalFrames) * 100),
-          encodedBytes,
-          message: 'Export cancelled by user.',
+      for (let f = 0; f < totalFrames; f += step) {
+        if (signal.aborted) {
+          if (recorder.state !== 'inactive') recorder.stop();
+          onProgress({
+            phase: 'cancelled',
+            currentFrame: f,
+            totalFrames,
+            percent: Math.round((f / totalFrames) * 100),
+            encodedBytes,
+            message: 'Export cancelled by user.',
+            resolvedFormat,
+          });
+          throw new DOMException('Export cancelled', 'AbortError');
+        }
+        const layers = buildCompositorLayersAtFrame(timeline, f, {
+          width: options.width,
+          height: options.height,
+          useProxy: false,
         });
-        throw new DOMException('Export cancelled', 'AbortError');
+        compositor.renderFrame(layers);
+        await new Promise((r) => setTimeout(r, 16));
+        onProgress({
+          phase: 'encoding',
+          currentFrame: Math.min(totalFrames, f + step),
+          totalFrames,
+          percent: Math.min(96, Math.round(((f + step) / totalFrames) * 96)),
+          encodedBytes,
+          message: `Rendering frame ${Math.min(totalFrames, f + step)} / ${totalFrames} (${plan.videoCodecLabel})...`,
+          resolvedFormat,
+        });
       }
-      const layers = buildCompositorLayersAtFrame(timeline, f, {
-        width: options.width,
-        height: options.height,
-        useProxy: false,
-      });
-      compositor.renderFrame(layers);
-      await new Promise((r) => setTimeout(r, 16));
-      onProgress({
-        phase: 'encoding',
-        currentFrame: Math.min(totalFrames, f + step),
-        totalFrames,
-        percent: Math.min(96, Math.round(((f + step) / totalFrames) * 96)),
-        encodedBytes,
-        message: `Rendering frame ${Math.min(totalFrames, f + step)} / ${totalFrames}...`,
-      });
-    }
 
-    recorder.stop();
-    const blob = await donePromise;
-    onProgress({
-      phase: 'completed',
-      currentFrame: totalFrames,
-      totalFrames,
-      percent: 100,
-      encodedBytes: blob.size,
-      message: `Export complete (${(blob.size / 1024).toFixed(1)} KB, Full-Res Source).`,
-    });
-    return blob;
+      if (recorder.state !== 'inactive') recorder.stop();
+      const blob = await donePromise;
+      onProgress({
+        phase: 'completed',
+        currentFrame: totalFrames,
+        totalFrames,
+        percent: 100,
+        encodedBytes: blob.size,
+        message: `Export complete (${(blob.size / 1024).toFixed(1)} KB · ${plan.resolvedContainer.toUpperCase()} via MediaRecorder Fallback).`,
+        resolvedFormat,
+      });
+      return blob;
+    } finally {
+      stream.getTracks().forEach((t) => t.stop());
+    }
   }
 }
 

@@ -1,9 +1,10 @@
-import React, { useRef, useState } from 'react';
-import { CheckCircle2, Download, Film, ShieldCheck, X } from 'lucide-react';
-import { ExportOptions, ExportProgress } from '../core/adapters';
+import React, { useEffect, useRef, useState } from 'react';
+import { AlertTriangle, CheckCircle2, Cpu, Download, Film, ShieldCheck, X } from 'lucide-react';
+import { ExportOptions, ExportProgress, ExportResolvedFormat } from '../core/adapters';
+import { ResolvedExportPlan } from '../core/codecNegotiation';
 import { OtioTimeline, getTimelineDuration } from '../core/otioSchema';
 import { toTimecode } from '../core/rationalTime';
-import { mediaExporter } from '../engine/mediaExporter';
+import { mediaExporter, probeBrowserExportPlan } from '../engine/mediaExporter';
 
 interface ExportModalProps {
   timeline: OtioTimeline;
@@ -17,11 +18,13 @@ export const ExportModal: React.FC<ExportModalProps> = ({ timeline, onClose }) =
   const [container, setContainer] = useState<'webm' | 'mp4'>('mp4');
   const [resolution, setResolution] = useState<'720p' | '1080p'>('1080p');
   const [bitrateMbps, setBitrateMbps] = useState<number>(8);
+  const [probedPlan, setProbedPlan] = useState<ResolvedExportPlan | null>(null);
   const [progress, setProgress] = useState<ExportProgress | null>(null);
   const [downloadUrl, setDownloadUrl] = useState<string | null>(null);
   const [isExporting, setIsExporting] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
+  const downloadUrlRef = useRef<string | null>(null);
 
   const getDimensions = () => {
     const baseLong = resolution === '1080p' ? 1920 : 1280;
@@ -30,6 +33,41 @@ export const ExportModal: React.FC<ExportModalProps> = ({ timeline, onClose }) =
     if (settings.aspectRatio === '1:1') return { width: baseShort, height: baseShort };
     return { width: baseLong, height: baseShort };
   };
+
+  const dims = getDimensions();
+
+  // Revoke any object URL on unmount so exported blobs never leak browser RAM
+  useEffect(() => {
+    downloadUrlRef.current = downloadUrl;
+  }, [downloadUrl]);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+      if (downloadUrlRef.current) {
+        URL.revokeObjectURL(downloadUrlRef.current);
+      }
+    };
+  }, []);
+
+  // Proactively probe WebCodecs VideoEncoder + AudioEncoder capabilities for current settings
+  useEffect(() => {
+    let cancelled = false;
+    void probeBrowserExportPlan(
+      container,
+      dims.width,
+      dims.height,
+      settings.fps,
+      bitrateMbps * 1_000_000,
+      !settings.masterMuted,
+      192_000
+    ).then((plan) => {
+      if (!cancelled) setProbedPlan(plan);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [container, dims.width, dims.height, settings.fps, bitrateMbps, settings.masterMuted]);
 
   const handleStartExport = async () => {
     if (downloadUrl) {
@@ -40,7 +78,6 @@ export const ExportModal: React.FC<ExportModalProps> = ({ timeline, onClose }) =
     abortRef.current = controller;
     setIsExporting(true);
 
-    const dims = getDimensions();
     const opts: ExportOptions = {
       container,
       videoCodec: container === 'mp4' ? 'avc1.42001f' : 'vp8',
@@ -86,8 +123,23 @@ export const ExportModal: React.FC<ExportModalProps> = ({ timeline, onClose }) =
     }
   };
 
-  const dims = getDimensions();
-  const safeFileName = `${timeline.name.replace(/[^a-zA-Z0-9_-]/g, '_')}.${container}`;
+  const activeFormat: ExportResolvedFormat | null =
+    progress?.resolvedFormat ||
+    (probedPlan
+      ? {
+          requestedContainer: probedPlan.requestedContainer,
+          resolvedContainer: probedPlan.resolvedContainer,
+          videoCodecLabel: probedPlan.videoCodecLabel,
+          audioCodecLabel: probedPlan.audioCodecLabel,
+          muxerEngine: probedPlan.muxerEngine,
+          fileExtension: probedPlan.fileExtension,
+          fallbackOccurred: probedPlan.fallbackOccurred,
+          fallbackReason: probedPlan.fallbackReason,
+        }
+      : null);
+
+  const effectiveExtension = activeFormat?.fileExtension || container;
+  const safeFileName = `${timeline.name.replace(/[^a-zA-Z0-9_-]/g, '_')}.${effectiveExtension}`;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
@@ -119,8 +171,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({ timeline, onClose }) =
 
         <div className="p-5 space-y-4">
           <div className="flex items-center justify-between text-xs text-[#9ea7ba] border-b border-[#232836] pb-3">
-            <span>{timeline.name}</span>
-            <span className="font-mono-tabular">
+            <span className="truncate pr-2">{timeline.name}</span>
+            <span className="font-mono-tabular shrink-0">
               {dims.width}×{dims.height} · {settings.fps}fps · {toTimecode(duration, true)}
             </span>
           </div>
@@ -192,6 +244,45 @@ export const ExportModal: React.FC<ExportModalProps> = ({ timeline, onClose }) =
               className="w-full nle-slider"
             />
           </div>
+
+          {/* Probed / Active Resolved Output Codec & Container Summary */}
+          {activeFormat && (
+            <div
+              data-testid="export-resolved-format"
+              className="rounded-lg border border-[#2a3142] bg-[#121620] p-2.5 space-y-1.5"
+            >
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-[#d8dfee]">
+                  <Cpu className="w-3.5 h-3.5 text-blue-400" />
+                  <span>Resolved Output</span>
+                </span>
+                <span className="font-mono-tabular text-[10px] uppercase px-1.5 py-0.5 rounded bg-[#1d2434] text-blue-300 border border-blue-500/30">
+                  .{activeFormat.fileExtension} · {activeFormat.muxerEngine}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-2 text-[10px] text-[#9ea8bd]">
+                <div>
+                  <span className="text-[#6f7a91]">Video: </span>
+                  <span className="text-[#dce2f0] font-medium">{activeFormat.videoCodecLabel}</span>
+                </div>
+                <div>
+                  <span className="text-[#6f7a91]">Audio: </span>
+                  <span className="text-[#dce2f0] font-medium">{activeFormat.audioCodecLabel}</span>
+                </div>
+              </div>
+
+              {activeFormat.fallbackOccurred && activeFormat.fallbackReason && (
+                <div
+                  role="status"
+                  data-testid="export-fallback-banner"
+                  className="mt-1.5 flex items-start gap-2 rounded-md border border-amber-500/35 bg-amber-500/10 p-2 text-[10px] leading-relaxed text-amber-200"
+                >
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                  <span>{activeFormat.fallbackReason}</span>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Proxy Bypass Assurance */}
           <div className="flex items-start gap-2 rounded-lg border border-[#273245] bg-[#131924] p-2.5 text-[11px] text-[#9eb4d8]">

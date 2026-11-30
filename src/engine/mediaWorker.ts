@@ -8,6 +8,15 @@
 
 import { Muxer as Mp4Muxer, ArrayBufferTarget as Mp4Target } from 'mp4-muxer';
 import { Muxer as WebMMuxer, ArrayBufferTarget as WebMTarget } from 'webm-muxer';
+import {
+  AUDIO_CODEC_PROBE_ORDER,
+  AudioCodecCandidate,
+  CodecSupportMatrix,
+  ResolvedExportPlan,
+  VIDEO_CODEC_PROBE_ORDER,
+  VideoCodecCandidate,
+  resolveExportPlan,
+} from '../core/codecNegotiation';
 
 const MAX_ENCODE_QUEUE = 6;
 const MAX_DECODE_QUEUE = 4;
@@ -18,8 +27,9 @@ interface EncodeInitMsg {
   height: number;
   fps: number;
   bitrate: number;
-  codec: 'vp8' | 'vp09.00.10.08' | 'avc1.42001f';
+  codec: VideoCodecCandidate;
   container: 'webm' | 'mp4';
+  includeAudio?: boolean;
   audioSampleRate?: number;
   audioChannels?: number;
   audioBitrate?: number;
@@ -465,8 +475,9 @@ self.onmessage = async (event: MessageEvent<WorkerInbound>) => {
       if (videoDecoder && videoDecoder.state !== 'closed') videoDecoder.close();
       videoDecoder = new VideoDecoder({
         output: async (frame: VideoFrame) => {
+          let bitmap: ImageBitmap | null = null;
           try {
-            const bitmap = await createImageBitmap(frame);
+            bitmap = await createImageBitmap(frame);
             const timestampUs = frame.timestamp;
             const width = frame.displayWidth;
             const height = frame.displayHeight;
@@ -474,7 +485,9 @@ self.onmessage = async (event: MessageEvent<WorkerInbound>) => {
               { type: 'DECODED_VIDEO_FRAME', bitmap, timestampUs, width, height },
               [bitmap]
             );
+            bitmap = null;
           } finally {
+            if (bitmap) bitmap.close();
             frame.close();
           }
         },
@@ -522,8 +535,9 @@ self.onmessage = async (event: MessageEvent<WorkerInbound>) => {
       if (videoDecoder && videoDecoder.state !== 'closed') videoDecoder.close();
       videoDecoder = new VideoDecoder({
         output: async (frame: VideoFrame) => {
+          let bitmap: ImageBitmap | null = null;
           try {
-            const bitmap = await createImageBitmap(frame);
+            bitmap = await createImageBitmap(frame);
             const timestampUs = frame.timestamp;
             const width = frame.displayWidth;
             const height = frame.displayHeight;
@@ -531,7 +545,9 @@ self.onmessage = async (event: MessageEvent<WorkerInbound>) => {
               { type: 'DECODED_VIDEO_FRAME', bitmap, timestampUs, width, height },
               [bitmap]
             );
+            bitmap = null;
           } finally {
+            if (bitmap) bitmap.close();
             frame.close();
           }
         },
@@ -620,19 +636,27 @@ self.onmessage = async (event: MessageEvent<WorkerInbound>) => {
 
     // ---- WebCodecs VideoEncoder + AudioEncoder -> `mp4-muxer` / `webm-muxer` ----
     if (msg.type === 'ENCODE_INIT') {
+      disposeAllCodecs();
       if (typeof VideoEncoder === 'undefined') {
         self.postMessage({ type: 'ENCODE_UNSUPPORTED', reason: 'WebCodecs VideoEncoder unavailable' });
         return;
       }
 
-      activeContainer = msg.container;
-      const desiredCodecs: Array<'avc1.42001f' | 'vp09.00.10.08' | 'vp8'> =
-        msg.container === 'mp4'
-          ? ['avc1.42001f', 'vp09.00.10.08', 'vp8']
-          : [msg.codec === 'avc1.42001f' ? 'vp09.00.10.08' : msg.codec, 'vp8'];
+      const audioSampleRate = msg.audioSampleRate || 48000;
+      const audioChannels = msg.audioChannels || 2;
+      const audioBitrate = msg.audioBitrate || 128000;
+      const includeAudio = msg.includeAudio !== false;
 
-      let selectedCodec: 'avc1.42001f' | 'vp09.00.10.08' | 'vp8' | null = null;
-      for (const candidate of desiredCodecs) {
+      // Probe all candidate video codecs across both containers so MP4 can fall back cleanly
+      // to WebM (VP9/VP8 + Opus) on platforms lacking proprietary AAC encoding.
+      const uniqueVideoCodecs = Array.from(
+        new Set<VideoCodecCandidate>([
+          ...VIDEO_CODEC_PROBE_ORDER.mp4,
+          ...VIDEO_CODEC_PROBE_ORDER.webm,
+        ])
+      );
+      const videoSupport: Partial<Record<VideoCodecCandidate, boolean>> = {};
+      for (const candidate of uniqueVideoCodecs) {
         const support = await VideoEncoder.isConfigSupported({
           codec: candidate,
           width: msg.width,
@@ -640,43 +664,49 @@ self.onmessage = async (event: MessageEvent<WorkerInbound>) => {
           bitrate: msg.bitrate,
           framerate: msg.fps,
         }).catch(() => ({ supported: false }));
-        if (support.supported) {
-          selectedCodec = candidate;
-          break;
-        }
+        videoSupport[candidate] = Boolean(support.supported);
       }
 
-      if (!selectedCodec) {
-        self.postMessage({ type: 'ENCODE_UNSUPPORTED', reason: `No supported video codec for ${msg.container}` });
-        return;
-      }
-
-      const useMp4 = msg.container === 'mp4' && selectedCodec.startsWith('avc1');
-      activeContainer = useMp4 ? 'mp4' : 'webm';
-
-      // Probe AudioEncoder codec matching target container (AAC or Opus for MP4, Opus for WebM)
-      const audioSampleRate = msg.audioSampleRate || 48000;
-      const audioChannels = msg.audioChannels || 2;
-      const audioBitrate = msg.audioBitrate || 128000;
-      let selectedAudioCodec: 'mp4a.40.2' | 'opus' | null = null;
-
-      if (typeof AudioEncoder !== 'undefined') {
-        const audioCandidates: Array<'mp4a.40.2' | 'opus'> = useMp4
-          ? ['mp4a.40.2', 'opus']
-          : ['opus'];
-        for (const cand of audioCandidates) {
+      const hasAudioEncoder = typeof AudioEncoder !== 'undefined';
+      const audioSupport: Partial<Record<AudioCodecCandidate, boolean>> = {};
+      if (hasAudioEncoder) {
+        for (const cand of AUDIO_CODEC_PROBE_ORDER) {
           const sup = await AudioEncoder.isConfigSupported({
             codec: cand,
             sampleRate: audioSampleRate,
             numberOfChannels: audioChannels,
             bitrate: audioBitrate,
           }).catch(() => ({ supported: false }));
-          if (sup.supported) {
-            selectedAudioCodec = cand;
-            break;
-          }
+          audioSupport[cand] = Boolean(sup.supported);
         }
       }
+
+      const supportMatrix: CodecSupportMatrix = {
+        video: videoSupport,
+        audio: audioSupport,
+        hasWebCodecsVideo: true,
+        hasWebCodecsAudio: hasAudioEncoder,
+      };
+      const plan: ResolvedExportPlan | null = resolveExportPlan(
+        msg.container,
+        supportMatrix,
+        includeAudio
+      );
+
+      if (!plan || plan.videoCodec === 'mediarecorder') {
+        self.postMessage({
+          type: 'ENCODE_UNSUPPORTED',
+          reason: `No supported WebCodecs encoder configuration for ${msg.container}.`,
+        });
+        return;
+      }
+
+      const selectedCodec = plan.videoCodec;
+      const selectedAudioCodec: AudioCodecCandidate | null =
+        plan.audioCodec === 'none' ? null : plan.audioCodec;
+      const useMp4 = plan.resolvedContainer === 'mp4';
+      activeContainer = plan.resolvedContainer;
+      activeAudioCodecLabel = plan.audioCodecLabel;
 
       encodedChunksCount = 0;
       approxEncodedBytes = 0;
@@ -739,6 +769,7 @@ self.onmessage = async (event: MessageEvent<WorkerInbound>) => {
           }
         },
         error: (err) => {
+          disposeAllCodecs();
           self.postMessage({ type: 'ENCODE_ERROR', error: String(err) });
         },
       });
@@ -751,28 +782,34 @@ self.onmessage = async (event: MessageEvent<WorkerInbound>) => {
         framerate: msg.fps,
       });
 
-      activeAudioCodecLabel = selectedAudioCodec === 'mp4a.40.2' ? 'AAC' : selectedAudioCodec === 'opus' ? 'Opus' : 'none';
-
-      if (selectedAudioCodec && typeof AudioEncoder !== 'undefined') {
-        audioEncoder = new AudioEncoder({
-          output: (chunk: EncodedAudioChunk, meta?: EncodedAudioChunkMetadata) => {
-            approxEncodedBytes += chunk.byteLength;
-            if (mp4Muxer) {
-              mp4Muxer.addAudioChunk(chunk, meta);
-            } else if (webmMuxer) {
-              webmMuxer.addAudioChunk(chunk, meta);
-            }
-          },
-          error: () => {
-            // Non-fatal: continue video export
-          },
-        });
-        audioEncoder.configure({
-          codec: selectedAudioCodec,
-          sampleRate: audioSampleRate,
-          numberOfChannels: audioChannels,
-          bitrate: audioBitrate,
-        });
+      if (selectedAudioCodec && hasAudioEncoder) {
+        try {
+          audioEncoder = new AudioEncoder({
+            output: (chunk: EncodedAudioChunk, meta?: EncodedAudioChunkMetadata) => {
+              approxEncodedBytes += chunk.byteLength;
+              if (mp4Muxer) {
+                mp4Muxer.addAudioChunk(chunk, meta);
+              } else if (webmMuxer) {
+                webmMuxer.addAudioChunk(chunk, meta);
+              }
+            },
+            error: () => {
+              // Non-fatal: release broken audio encoder and allow video export to finish
+              try {
+                if (audioEncoder && audioEncoder.state !== 'closed') audioEncoder.close();
+              } catch { /* noop */ }
+              audioEncoder = null;
+            },
+          });
+          audioEncoder.configure({
+            codec: selectedAudioCodec,
+            sampleRate: audioSampleRate,
+            numberOfChannels: audioChannels,
+            bitrate: audioBitrate,
+          });
+        } catch {
+          audioEncoder = null;
+        }
       }
 
       self.postMessage({
@@ -781,56 +818,76 @@ self.onmessage = async (event: MessageEvent<WorkerInbound>) => {
         container: activeContainer,
         audioEncoderReady: Boolean(audioEncoder),
         audioCodecLabel: activeAudioCodecLabel,
-        muxerEngine: useMp4 ? 'mp4-muxer' : 'webm-muxer',
+        muxerEngine: plan.muxerEngine,
+        resolvedPlan: plan,
       });
       return;
     }
 
     if (msg.type === 'ENCODE_FRAME') {
-      if (!videoEncoder || videoEncoder.state !== 'configured') {
-        msg.bitmap.close();
-        return;
-      }
-      await waitForEncodeBackpressure();
       let frame: VideoFrame | null = null;
       try {
+        if (!videoEncoder || videoEncoder.state !== 'configured') {
+          self.postMessage({
+            type: 'ENCODE_ERROR',
+            error: 'VideoEncoder is not configured or was closed.',
+          });
+          return;
+        }
+        await waitForEncodeBackpressure();
+        if (!videoEncoder || videoEncoder.state !== 'configured') {
+          self.postMessage({
+            type: 'ENCODE_ERROR',
+            error: 'VideoEncoder closed during backpressure wait.',
+          });
+          return;
+        }
         frame = new VideoFrame(msg.bitmap, {
           timestamp: msg.timestampUs,
           duration: msg.durationUs,
         });
         videoEncoder.encode(frame, { keyFrame: msg.keyFrame });
+        self.postMessage({
+          type: 'ENCODE_ACK',
+          queueSize: videoEncoder.encodeQueueSize,
+          encodedBytes: approxEncodedBytes,
+          chunks: encodedChunksCount,
+        });
       } finally {
         if (frame) frame.close();
-        msg.bitmap.close();
+        try {
+          msg.bitmap.close();
+        } catch { /* noop */ }
       }
-      self.postMessage({
-        type: 'ENCODE_ACK',
-        queueSize: videoEncoder.encodeQueueSize,
-        encodedBytes: approxEncodedBytes,
-        chunks: encodedChunksCount,
-      });
       return;
     }
 
     if (msg.type === 'ENCODE_AUDIO') {
-      if (!audioEncoder || audioEncoder.state !== 'configured' || typeof AudioData === 'undefined') {
-        return;
-      }
-      await waitForEncodeBackpressure();
       let audioData: AudioData | null = null;
       try {
-        const numberOfFrames = Math.floor(msg.samples.length / Math.max(1, msg.numberOfChannels));
-        const pcmCopy = new Float32Array(msg.samples.length);
-        pcmCopy.set(msg.samples);
-        audioData = new AudioData({
-          format: 'f32',
-          sampleRate: msg.sampleRate,
-          numberOfFrames,
-          numberOfChannels: msg.numberOfChannels,
-          timestamp: msg.timestampUs,
-          data: pcmCopy,
+        if (audioEncoder && audioEncoder.state === 'configured' && typeof AudioData !== 'undefined') {
+          await waitForEncodeBackpressure();
+          if (audioEncoder && audioEncoder.state === 'configured') {
+            const numberOfFrames = Math.floor(msg.samples.length / Math.max(1, msg.numberOfChannels));
+            if (numberOfFrames > 0) {
+              const pcmCopy = new Float32Array(msg.samples.length);
+              pcmCopy.set(msg.samples);
+              audioData = new AudioData({
+                format: 'f32',
+                sampleRate: msg.sampleRate,
+                numberOfFrames,
+                numberOfChannels: msg.numberOfChannels,
+                timestamp: msg.timestampUs,
+                data: pcmCopy,
+              });
+              audioEncoder.encode(audioData);
+            }
+          }
+        }
+        self.postMessage({
+          type: 'ENCODE_AUDIO_ACK',
+          queueSize: audioEncoder ? audioEncoder.encodeQueueSize : 0,
         });
-        audioEncoder.encode(audioData);
       } finally {
         if (audioData) audioData.close();
       }
@@ -838,37 +895,36 @@ self.onmessage = async (event: MessageEvent<WorkerInbound>) => {
     }
 
     if (msg.type === 'ENCODE_FINALIZE') {
-      if (videoEncoder && videoEncoder.state === 'configured') {
-        await videoEncoder.flush();
-        videoEncoder.close();
-      }
-      if (audioEncoder && audioEncoder.state === 'configured') {
-        await audioEncoder.flush();
-        audioEncoder.close();
-      }
-      videoEncoder = null;
-      audioEncoder = null;
+      try {
+        if (videoEncoder && videoEncoder.state === 'configured') {
+          await videoEncoder.flush();
+          videoEncoder.close();
+        }
+        if (audioEncoder && audioEncoder.state === 'configured') {
+          await audioEncoder.flush();
+          audioEncoder.close();
+        }
 
-      let resultBuffer = new ArrayBuffer(0);
-      if (mp4Muxer && mp4Target) {
-        mp4Muxer.finalize();
-        resultBuffer = mp4Target.buffer;
-      } else if (webmMuxer && webmTarget) {
-        webmMuxer.finalize();
-        resultBuffer = webmTarget.buffer;
-      }
-      mp4Muxer = null;
-      mp4Target = null;
-      webmMuxer = null;
-      webmTarget = null;
+        let resultBuffer = new ArrayBuffer(0);
+        if (mp4Muxer && mp4Target) {
+          mp4Muxer.finalize();
+          resultBuffer = mp4Target.buffer;
+        } else if (webmMuxer && webmTarget) {
+          webmMuxer.finalize();
+          resultBuffer = webmTarget.buffer;
+        }
 
-      const mimeType = activeContainer === 'mp4' ? 'video/mp4' : 'video/webm';
-      (self as unknown as Worker).postMessage(
-        { type: 'ENCODE_DONE', buffer: resultBuffer, mimeType },
-        [resultBuffer]
-      );
+        const mimeType = activeContainer === 'mp4' ? 'video/mp4' : 'video/webm';
+        (self as unknown as Worker).postMessage(
+          { type: 'ENCODE_DONE', buffer: resultBuffer, mimeType },
+          [resultBuffer]
+        );
+      } finally {
+        disposeAllCodecs();
+      }
     }
   } catch (err) {
+    disposeAllCodecs();
     self.postMessage({ type: 'ENCODE_ERROR', error: err instanceof Error ? err.message : String(err) });
   }
 };

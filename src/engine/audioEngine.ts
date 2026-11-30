@@ -9,6 +9,11 @@
 
 import { AudioEngine, AudioMeterLevels } from '../core/adapters';
 import {
+  buildClipGainEnvelope,
+  buildSpeedRampAudioAutomation,
+  mergeOverlappingWindows,
+} from '../core/audioMixPlan';
+import {
   OtioClip,
   OtioTimeline,
   OtioTransition,
@@ -116,7 +121,7 @@ export async function renderOfflineAudioMixdown(
   const settings = timeline.metadata['cutcraft.settings'];
   if (settings.masterMuted) return null;
 
-  const safeDur = Math.max(0.5, Math.min(60, totalDurationSec));
+  const safeDur = Math.max(0.5, Math.min(300, totalDurationSec));
   const totalSamples = Math.max(sampleRate, Math.ceil(safeDur * sampleRate));
   const offline = new OfflineAudioContext(2, totalSamples, sampleRate);
   const fps = settings.fps || 30;
@@ -166,6 +171,9 @@ export async function renderOfflineAudioMixdown(
     }
   }
 
+  const mergedDialogueWindows = mergeOverlappingWindows(dialogueWindows, 0.16);
+  const mergedSweepWindows = mergeOverlappingWindows(audioSweepWindows, 0.05);
+
   let scheduledAnyClip = false;
 
   for (const track of tracks) {
@@ -186,14 +194,19 @@ export async function renderOfflineAudioMixdown(
       const durSec = endSec - startSec;
 
       const eff = computeEffectiveClipParams(clip, 0);
+      const speedRamp = clip.metadata['cutcraft.pro'].speedRamp;
+      const ratePoints = buildSpeedRampAudioAutomation(startSec, endSec, eff.speed, speedRamp, 16);
       const decoded = importedAudioBuffers.get(clip.media_reference.id);
 
       // Build clip source (real decoded PCM AudioBuffer if imported, else warm harmonic studio bed for audio tracks)
-      let sourceNode: AudioNode | null = null;
+      let sourceNode: AudioBufferSourceNode | null = null;
       if (decoded) {
         const bufSrc = offline.createBufferSource();
         bufSrc.buffer = decoded;
-        bufSrc.playbackRate.value = Math.max(0.25, Math.min(4, eff.speed));
+        bufSrc.playbackRate.setValueAtTime(ratePoints[0].rate, startSec);
+        for (let r = 1; r < ratePoints.length; r++) {
+          bufSrc.playbackRate.linearRampToValueAtTime(ratePoints[r].rate, ratePoints[r].timeSec);
+        }
         const srcOffset = Math.max(0, clip.source_range.start_time.value / fps);
         bufSrc.start(startSec, Math.min(srcOffset, Math.max(0, decoded.duration - 0.05)), durSec);
         sourceNode = bufSrc;
@@ -232,6 +245,10 @@ export async function renderOfflineAudioMixdown(
         }
         const bufSrc = offline.createBufferSource();
         bufSrc.buffer = synthBuf;
+        bufSrc.playbackRate.setValueAtTime(ratePoints[0].rate, startSec);
+        for (let r = 1; r < ratePoints.length; r++) {
+          bufSrc.playbackRate.linearRampToValueAtTime(ratePoints[r].rate, ratePoints[r].timeSec);
+        }
         bufSrc.start(startSec, 0, durSec);
         sourceNode = bufSrc;
         scheduledAnyClip = true;
@@ -280,33 +297,35 @@ export async function renderOfflineAudioMixdown(
 
       const clipGain = offline.createGain();
       const baseGain = Math.max(0, Math.min(2, eff.volume * hdr.volume));
-      clipGain.gain.setValueAtTime(baseGain, startSec);
-
-      // Apply Auto-Ducking envelope (-10dB under active dialogue windows)
-      if (eff.autoDuck && dialogueWindows.length > 0) {
-        const duckGain = baseGain * 0.316; // ~ -10 dB
-        for (const win of dialogueWindows) {
-          const ovStart = Math.max(startSec, win.start);
-          const ovEnd = Math.min(endSec, win.end);
-          if (ovEnd > ovStart + 0.05) {
-            clipGain.gain.setValueAtTime(baseGain, Math.max(startSec, ovStart - 0.12));
-            clipGain.gain.linearRampToValueAtTime(duckGain, ovStart + 0.03);
-            clipGain.gain.setValueAtTime(duckGain, Math.max(ovStart + 0.03, ovEnd - 0.05));
-            clipGain.gain.linearRampToValueAtTime(baseGain, Math.min(endSec, ovEnd + 0.18));
-          }
+      const gainEnvelope = buildClipGainEnvelope(
+        startSec,
+        endSec,
+        baseGain,
+        mergedDialogueWindows,
+        eff.autoDuck
+      );
+      for (const pt of gainEnvelope) {
+        if (pt.ramp === 'set') {
+          clipGain.gain.setValueAtTime(pt.gain, pt.timeSec);
+        } else {
+          clipGain.gain.linearRampToValueAtTime(pt.gain, pt.timeSec);
         }
       }
 
-      // Apply Audio_Sweep transition swoosh filter & gain dip automation
+      // Apply Audio_Sweep transition swoosh filter automation (non-overlapping)
       const sweepFilter = offline.createBiquadFilter();
       sweepFilter.type = 'lowpass';
       sweepFilter.frequency.setValueAtTime(18000, startSec);
-      for (const sw of audioSweepWindows) {
+      for (const sw of mergedSweepWindows) {
         if (sw.end > startSec && sw.start < endSec) {
-          const mid = (sw.start + sw.end) / 2;
-          sweepFilter.frequency.setValueAtTime(18000, Math.max(startSec, sw.start));
-          sweepFilter.frequency.exponentialRampToValueAtTime(650, Math.max(startSec + 0.02, mid));
-          sweepFilter.frequency.exponentialRampToValueAtTime(18000, Math.min(endSec, sw.end));
+          const swStart = Math.max(startSec, sw.start);
+          const swEnd = Math.min(endSec, sw.end);
+          if (swEnd > swStart + 0.04) {
+            const mid = (swStart + swEnd) / 2;
+            sweepFilter.frequency.setValueAtTime(18000, swStart);
+            sweepFilter.frequency.exponentialRampToValueAtTime(650, mid);
+            sweepFilter.frequency.exponentialRampToValueAtTime(18000, swEnd);
+          }
         }
       }
 
@@ -535,6 +554,25 @@ export class WebAudioEngine implements AudioEngine {
     const hasSolo = tracks.some((t) => t.kind === 'Audio' && t.metadata['cutcraft.track'].solo);
     const now = this.ctx.currentTime;
 
+    // Collect merged dialogue windows so live playback auto-ducking matches OfflineAudioContext export
+    const rawDialogueWindows: Array<{ start: number; end: number }> = [];
+    for (const tr of tracks) {
+      const thdr = tr.metadata['cutcraft.track'];
+      if (thdr.muted || !tr.enabled || tr.kind !== 'Audio') continue;
+      for (const entry of getTrackLayout(tr, fps)) {
+        if (entry.item.OTIO_SCHEMA !== 'Clip.2' || !entry.item.enabled) continue;
+        const role = entry.item.metadata['cutcraft.sync']?.role;
+        if (
+          thdr.code === 'A1' ||
+          role === 'linked-audio' ||
+          /mic|voice|interview|dialog/i.test(entry.item.name)
+        ) {
+          rawDialogueWindows.push({ start: entry.start.value / fps, end: entry.end.value / fps });
+        }
+      }
+    }
+    const mergedDialogue = mergeOverlappingWindows(rawDialogueWindows, 0.16);
+
     for (const track of tracks) {
       const hdr = track.metadata['cutcraft.track'];
       const bus = this.ensureTrackBus(track.id);
@@ -568,13 +606,46 @@ export class WebAudioEngine implements AudioEngine {
         if (decoded) {
           const src = this.ctx.createBufferSource();
           src.buffer = decoded;
-          src.playbackRate.value = eff.speed;
+          const speedRamp = clip.metadata['cutcraft.pro'].speedRamp;
+          const ratePoints = buildSpeedRampAudioAutomation(startSec, endSec, eff.speed, speedRamp, 16);
+          const when = now + Math.max(0, startSec - offsetSec);
+
+          // Schedule playbackRate automation aligned with live playhead clock
+          const initialRate =
+            ratePoints.find((p) => p.timeSec >= Math.max(offsetSec, startSec))?.rate ?? eff.speed;
+          src.playbackRate.setValueAtTime(initialRate, when);
+          for (const pt of ratePoints) {
+            if (pt.timeSec > Math.max(offsetSec, startSec)) {
+              src.playbackRate.linearRampToValueAtTime(pt.rate, now + (pt.timeSec - offsetSec));
+            }
+          }
+
+          // Schedule anti-click + auto-ducking gain envelope matching offline export
           const clipGain = this.ctx.createGain();
-          clipGain.gain.value = eff.volume;
+          const gainPts = buildClipGainEnvelope(
+            startSec,
+            endSec,
+            eff.volume,
+            mergedDialogue,
+            eff.autoDuck
+          );
+          const startGain =
+            gainPts.find((p) => p.timeSec >= Math.max(offsetSec, startSec))?.gain ?? eff.volume;
+          clipGain.gain.setValueAtTime(startGain, when);
+          for (const pt of gainPts) {
+            if (pt.timeSec > Math.max(offsetSec, startSec)) {
+              const ctxTime = now + (pt.timeSec - offsetSec);
+              if (pt.ramp === 'set') {
+                clipGain.gain.setValueAtTime(pt.gain, ctxTime);
+              } else {
+                clipGain.gain.linearRampToValueAtTime(pt.gain, ctxTime);
+              }
+            }
+          }
+
           src.connect(clipGain);
           clipGain.connect(bus.highPass);
 
-          const when = now + Math.max(0, startSec - offsetSec);
           const srcOffset =
             clip.source_range.start_time.value / fps + Math.max(0, offsetSec - startSec);
           const duration = Math.max(0.05, endSec - Math.max(offsetSec, startSec));

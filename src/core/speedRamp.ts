@@ -108,26 +108,44 @@ export function createSpeedRampFromPreset(
   };
 }
 
+function clampSpeed(v: number): number {
+  if (!Number.isFinite(v)) return 1;
+  return Math.max(0.15, Math.min(6, v));
+}
+
+function clampNormTime(v: number): number {
+  if (!Number.isFinite(v)) return 0;
+  return Math.max(0, Math.min(1, v));
+}
+
 /** Evaluate instantaneous playback speed at normalized clip time `t` in [0..1]. */
 export function evaluateSpeedAtNormalizedTime(
   ramp: SpeedRampConfig | undefined,
   normalizedTime: number
 ): number {
-  if (!ramp || !ramp.enabled || ramp.points.length === 0) return 1;
-  const sorted = [...ramp.points].sort((a, b) => a.normalizedTime - b.normalizedTime);
-  const t = Math.max(0, Math.min(1, normalizedTime));
-  if (t <= sorted[0].normalizedTime) return Math.max(0.15, sorted[0].speed);
+  if (!ramp || !ramp.enabled || !Array.isArray(ramp.points) || ramp.points.length === 0) return 1;
+  const sorted = ramp.points
+    .map((pt) => ({
+      normalizedTime: clampNormTime(pt.normalizedTime),
+      speed: clampSpeed(pt.speed),
+      easing: pt.easing || 'linear',
+    }))
+    .sort((a, b) => a.normalizedTime - b.normalizedTime);
+
+  const t = clampNormTime(normalizedTime);
+  if (t <= sorted[0].normalizedTime) return sorted[0].speed;
   if (t >= sorted[sorted.length - 1].normalizedTime) {
-    return Math.max(0.15, sorted[sorted.length - 1].speed);
+    return sorted[sorted.length - 1].speed;
   }
   for (let i = 0; i < sorted.length - 1; i++) {
     const a = sorted[i];
     const b = sorted[i + 1];
     if (t >= a.normalizedTime && t <= b.normalizedTime) {
-      const span = Math.max(0.0001, b.normalizedTime - a.normalizedTime);
+      const span = b.normalizedTime - a.normalizedTime;
+      if (span <= 1e-6) return b.speed;
       const localT = (t - a.normalizedTime) / span;
       const eased = evaluateEasing(localT, a.easing);
-      return Math.max(0.15, Math.min(6, a.speed + (b.speed - a.speed) * eased));
+      return clampSpeed(a.speed + (b.speed - a.speed) * eased);
     }
   }
   return 1;
@@ -143,9 +161,16 @@ export function mapTimelineFrameToSourceFrame(
   baseSpeed: number,
   ramp?: SpeedRampConfig
 ): number {
-  const clampedFrame = Math.max(0, localFrame);
-  const safeBase = Math.max(0.15, Math.min(6, baseSpeed || 1));
-  if (!ramp || !ramp.enabled || ramp.points.length < 2 || clipDurationFrames <= 1) {
+  const clampedFrame = Number.isFinite(localFrame) ? Math.max(0, localFrame) : 0;
+  const safeBase = clampSpeed(baseSpeed || 1);
+  if (
+    !ramp ||
+    !ramp.enabled ||
+    !Array.isArray(ramp.points) ||
+    ramp.points.length < 2 ||
+    !Number.isFinite(clipDurationFrames) ||
+    clipDurationFrames <= 1
+  ) {
     return clampedFrame * safeBase;
   }
 

@@ -22,22 +22,26 @@ function formatSubtitleTimestamp(seconds: number, decimalSep: ',' | '.'): string
   return `${pad(h)}:${pad(m)}:${pad(s)}${decimalSep}${pad(ms, 3)}`;
 }
 
-function parseTimestampToSeconds(ts: string): number {
+function parseTimestampToSeconds(ts: string): number | null {
+  if (!ts) return null;
   const cleaned = ts.trim().replace(',', '.');
-  const parts = cleaned.split(':');
-  if (parts.length === 3) {
-    const h = Number(parts[0]) || 0;
-    const m = Number(parts[1]) || 0;
-    const s = Number(parts[2]) || 0;
+  const match3 = cleaned.match(/^(\d{1,3}):([0-5]?\d):([0-5]?\d(?:\.\d{1,3})?)$/);
+  if (match3) {
+    const h = Number(match3[1]);
+    const m = Number(match3[2]);
+    const s = Number(match3[3]);
+    if (!Number.isFinite(h) || !Number.isFinite(m) || !Number.isFinite(s)) return null;
     return h * 3600 + m * 60 + s;
   }
-  if (parts.length === 2) {
-    // WebVTT supports MM:SS.mmm shorthand
-    const m = Number(parts[0]) || 0;
-    const s = Number(parts[1]) || 0;
+  // WebVTT supports MM:SS.mmm shorthand
+  const match2 = cleaned.match(/^([0-5]?\d):([0-5]?\d(?:\.\d{1,3})?)$/);
+  if (match2) {
+    const m = Number(match2[1]);
+    const s = Number(match2[2]);
+    if (!Number.isFinite(m) || !Number.isFinite(s)) return null;
     return m * 60 + s;
   }
-  return 0;
+  return null;
 }
 
 /** Serialize timeline transcript segments into standard `.srt` text. */
@@ -72,7 +76,8 @@ export function serializeVTT(segments: TranscriptSegment[]): string {
 
 /** Parse standard `.srt` file text into RationalTime-aligned TranscriptSegments. */
 export function parseSRT(srtText: string, fps: number): TranscriptSegment[] {
-  const normalized = srtText.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+  const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 30;
+  const normalized = (srtText || '').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
   if (!normalized) return [];
 
   const blocks = normalized.split(/\n{2,}/);
@@ -85,19 +90,25 @@ export function parseSRT(srtText: string, fps: number): TranscriptSegment[] {
     const timingIdx = lines.findIndex((l) => l.includes('-->'));
     if (timingIdx < 0) continue;
 
-    const [rawStart, rawEnd] = lines[timingIdx].split('-->').map((s) => s.trim().split(/\s+/)[0]);
+    const parts = lines[timingIdx].split('-->');
+    if (parts.length < 2) continue;
+    const rawStart = parts[0].trim().split(/\s+/)[0];
+    const rawEnd = parts[1].trim().split(/\s+/)[0];
     const startSec = parseTimestampToSeconds(rawStart);
-    const endSec = Math.max(startSec + 0.2, parseTimestampToSeconds(rawEnd));
+    const parsedEnd = parseTimestampToSeconds(rawEnd);
+    if (startSec === null || parsedEnd === null) continue;
+
+    const endSec = Math.max(startSec + 0.2, parsedEnd);
     const text = lines.slice(timingIdx + 1).join(' ').trim();
     if (!text) continue;
 
-    const startFrame = Math.max(0, Math.round(startSec * fps));
-    const endFrame = Math.max(startFrame + 1, Math.round(endSec * fps));
+    const startFrame = Math.max(0, Math.round(startSec * safeFps));
+    const endFrame = Math.max(startFrame + 1, Math.round(endSec * safeFps));
 
     segments.push({
-      id: `srt-seg-${i + 1}-${startFrame}`,
-      start: rationalTime(startFrame, fps),
-      end: rationalTime(endFrame, fps),
+      id: `srt-seg-${segments.length + 1}-${startFrame}`,
+      start: rationalTime(startFrame, safeFps),
+      end: rationalTime(endFrame, safeFps),
       text,
       confidence: 1,
     });
@@ -108,26 +119,38 @@ export function parseSRT(srtText: string, fps: number): TranscriptSegment[] {
 
 /** Parse standard WebVTT (`.vtt`) text into RationalTime-aligned TranscriptSegments. */
 export function parseVTT(vttText: string, fps: number): TranscriptSegment[] {
-  const normalized = vttText.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+  const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 30;
+  const normalized = (vttText || '').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
   if (!normalized) return [];
 
-  // Strip leading WEBVTT header and optional NOTE/STYLE blocks
+  // Strip leading WEBVTT header and optional NOTE/STYLE/REGION blocks
   const blocks = normalized.split(/\n{2,}/);
   const segments: TranscriptSegment[] = [];
 
   for (let i = 0; i < blocks.length; i++) {
     const block = blocks[i].trim();
-    if (!block || /^WEBVTT\b/i.test(block) || /^NOTE\b/i.test(block) || /^STYLE\b/i.test(block)) {
+    if (
+      !block ||
+      /^WEBVTT\b/i.test(block) ||
+      /^NOTE\b/i.test(block) ||
+      /^STYLE\b/i.test(block) ||
+      /^REGION\b/i.test(block)
+    ) {
       continue;
     }
     const lines = block.split('\n').map((l) => l.trim()).filter(Boolean);
     const timingIdx = lines.findIndex((l) => l.includes('-->'));
     if (timingIdx < 0) continue;
 
-    const [rawStart, rawEndPart] = lines[timingIdx].split('-->').map((s) => s.trim());
-    const rawEnd = rawEndPart.split(/\s+/)[0]; // drop cue settings like align:center line:85%
+    const parts = lines[timingIdx].split('-->');
+    if (parts.length < 2) continue;
+    const rawStart = parts[0].trim().split(/\s+/)[0];
+    const rawEnd = parts[1].trim().split(/\s+/)[0]; // drop cue settings like align:center line:85%
     const startSec = parseTimestampToSeconds(rawStart);
-    const endSec = Math.max(startSec + 0.2, parseTimestampToSeconds(rawEnd));
+    const parsedEnd = parseTimestampToSeconds(rawEnd);
+    if (startSec === null || parsedEnd === null) continue;
+
+    const endSec = Math.max(startSec + 0.2, parsedEnd);
 
     let rawText = lines.slice(timingIdx + 1).join(' ').trim();
     let speaker: string | undefined;
@@ -140,13 +163,13 @@ export function parseVTT(vttText: string, fps: number): TranscriptSegment[] {
     const text = rawText.replace(/<\/?[a-zA-Z][^>]*>/g, '').trim();
     if (!text) continue;
 
-    const startFrame = Math.max(0, Math.round(startSec * fps));
-    const endFrame = Math.max(startFrame + 1, Math.round(endSec * fps));
+    const startFrame = Math.max(0, Math.round(startSec * safeFps));
+    const endFrame = Math.max(startFrame + 1, Math.round(endSec * safeFps));
 
     segments.push({
       id: `vtt-seg-${segments.length + 1}-${startFrame}`,
-      start: rationalTime(startFrame, fps),
-      end: rationalTime(endFrame, fps),
+      start: rationalTime(startFrame, safeFps),
+      end: rationalTime(endFrame, safeFps),
       text,
       ...(speaker ? { speaker } : {}),
       confidence: 1,
@@ -158,7 +181,7 @@ export function parseVTT(vttText: string, fps: number): TranscriptSegment[] {
 
 /** Auto-detect and parse either WebVTT (.vtt) or SubRip (.srt) subtitles. */
 export function parseSubtitles(text: string, fps: number): TranscriptSegment[] {
-  const trimmed = text.replace(/^\uFEFF/, '').trimStart();
+  const trimmed = (text || '').replace(/^\uFEFF/, '').trimStart();
   if (/^WEBVTT\b/i.test(trimmed)) {
     return parseVTT(text, fps);
   }

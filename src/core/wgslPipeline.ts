@@ -387,10 +387,15 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
   rgb = clamp(rgb * gain + lift * (vec3<f32>(1.0) - rgb), vec3<f32>(0.0), vec3<f32>(1.0));
   rgb = pow(max(rgb, vec3<f32>(0.0001)), vec3<f32>(1.0) / gamma);
 
-  // 5. Hardware Trilinear 3D LUT Sampling
+  // 5. Hardware Trilinear 3D LUT Sampling with Exact Half-Texel Alignment
+  // Maps [0..1] strictly to [0.5/N .. (N-0.5)/N] so high-contrast / log-HDR LUTs never crush blacks or clip highlights
   let lutIntensity = u.fx0.w;
   if (lutIntensity > 0.001) {
-    let lutColor = textureSampleLevel(lut3dTex, linearSampler, clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 0.0).rgb;
+    let lutDims = max(vec3<f32>(textureDimensions(lut3dTex, 0)), vec3<f32>(2.0));
+    let lutScale = (lutDims - vec3<f32>(1.0)) / lutDims;
+    let lutOffset = vec3<f32>(0.5) / lutDims;
+    let lutCoord = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * lutScale + lutOffset;
+    let lutColor = textureSampleLevel(lut3dTex, linearSampler, lutCoord, 0.0).rgb;
     rgb = mix(rgb, lutColor, lutIntensity);
   }
 
@@ -419,11 +424,16 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     rgb = rgb * vigFactor;
   }
 
-  // 8. Procedural Film Grain
+  // 8. Procedural Film Grain + Anti-Banding Sub-LSB Triangular Dither for 8-bit targets
   let grainAmt = u.grading1.w;
   if (grainAmt > 0.005) {
     let n = (hash12(uv * dims, u.lift_frame.w) - 0.5) * grainAmt * 0.22;
     rgb = rgb + vec3<f32>(n);
+  } else {
+    let d1 = hash12(uv * dims, u.lift_frame.w);
+    let d2 = hash12(uv * dims + vec2<f32>(13.37, 7.11), u.lift_frame.w);
+    let triDither = (d1 + d2 - 1.0) * (0.5 / 255.0);
+    rgb = rgb + vec3<f32>(triDither);
   }
 
   // 9. Shape / Linear / Radial Mask & Opacity

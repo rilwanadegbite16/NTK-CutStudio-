@@ -142,7 +142,11 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
   let lutIntensity = u.fx0.w;
   if (lutIntensity > 0.001) {
-    let lutColor = textureSampleLevel(lut3dTex, linearSampler, clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 0.0).rgb;
+    let lutDims = max(vec3<f32>(textureDimensions(lut3dTex, 0)), vec3<f32>(2.0));
+    let lutScale = (lutDims - vec3<f32>(1.0)) / lutDims;
+    let lutOffset = vec3<f32>(0.5) / lutDims;
+    let lutCoord = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * lutScale + lutOffset;
+    let lutColor = textureSampleLevel(lut3dTex, linearSampler, lutCoord, 0.0).rgb;
     rgb = mix(rgb, lutColor, lutIntensity);
   }
 
@@ -173,6 +177,11 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
   if (grainAmt > 0.005) {
     let n = (hash12(uv * dims, u.lift_frame.w) - 0.5) * grainAmt * 0.22;
     rgb = rgb + vec3<f32>(n);
+  } else {
+    let d1 = hash12(uv * dims, u.lift_frame.w);
+    let d2 = hash12(uv * dims + vec2<f32>(13.37, 7.11), u.lift_frame.w);
+    let triDither = (d1 + d2 - 1.0) * (0.5 / 255.0);
+    rgb = rgb + vec3<f32>(triDither);
   }
 
   let maskAlpha = compute_mask_alpha(uv);
