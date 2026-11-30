@@ -1,0 +1,11 @@
+[package]
+name = "nle-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Canonical OpenTimelineIO timeline model, exact RationalTime math, and deterministic edit CommandStore for native Rust + wgpu NLE builds."
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

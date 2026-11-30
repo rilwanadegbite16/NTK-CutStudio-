@@ -1,0 +1,6 @@
+{
+  "name": "CutCraft Studio",
+  "description": "Dual-Mode Non-Linear Video Editor (Simple & Pro Mode) with OpenTimelineIO canonical timeline, exact rational time math, WebCodecs/WebGPU pipeline, and installable Mobile PWA.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
