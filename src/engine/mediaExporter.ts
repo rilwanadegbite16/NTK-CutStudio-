@@ -72,14 +72,23 @@ export async function probeBrowserExportPlan(
     const videoSupport: Partial<Record<VideoCodecCandidate, boolean>> = {};
     await Promise.all(
       uniqueVideoCodecs.map(async (codec) => {
+        const baseCfg: VideoEncoderConfig = {
+          codec,
+          width,
+          height,
+          bitrate: bitrateBps,
+          framerate: fps,
+        };
         try {
-          const res = await VideoEncoder.isConfigSupported({
-            codec,
-            width,
-            height,
-            bitrate: bitrateBps,
-            framerate: fps,
+          const rtRes = await VideoEncoder.isConfigSupported({
+            ...baseCfg,
+            latencyMode: 'realtime',
           });
+          if (rtRes.supported) {
+            videoSupport[codec] = true;
+            return;
+          }
+          const res = await VideoEncoder.isConfigSupported(baseCfg);
           videoSupport[codec] = Boolean(res.supported);
         } catch {
           videoSupport[codec] = false;
@@ -288,11 +297,14 @@ export class BrowserMediaExporter implements MediaExporter<Blob, AbortSignal> {
         return undefined;
       }, 4500);
 
+      const step = totalFrames > 240 ? 2 : 1;
+      const effectiveFps = Math.max(1, Math.round(options.fps / step));
+
       worker.postMessage({
         type: 'ENCODE_INIT',
         width: options.width,
         height: options.height,
-        fps: options.fps,
+        fps: effectiveFps,
         bitrate: options.videoBitrateBps,
         codec: options.videoCodec,
         container: options.container,
@@ -322,7 +334,6 @@ export class BrowserMediaExporter implements MediaExporter<Blob, AbortSignal> {
       let encodedBytes = 0;
 
       // Render & encode frame-by-frame with backpressure & deterministic ImageBitmap disposal
-      const step = totalFrames > 240 ? 2 : 1;
       for (let f = 0; f < totalFrames; f += step) {
         if (signal.aborted) {
           onProgress({
@@ -360,7 +371,7 @@ export class BrowserMediaExporter implements MediaExporter<Blob, AbortSignal> {
             return Number(data.encodedBytes || encodedBytes);
           }
           return undefined;
-        }, 12000);
+        }, 25000);
 
         try {
           worker.postMessage(
@@ -413,7 +424,7 @@ export class BrowserMediaExporter implements MediaExporter<Blob, AbortSignal> {
         const mixedBuffer = await renderOfflineAudioMixdown(timeline, totalSec, sampleRate).catch(
           () => null
         );
-        const chunkFrames = 960; // 20ms frame at 48kHz
+        const chunkFrames = 4800; // 100ms chunk at 48kHz (Opus internally frames to 20ms packets)
         const totalSamples = mixedBuffer
           ? mixedBuffer.length
           : Math.ceil(totalSec * sampleRate);

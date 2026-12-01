@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   ArrowDown,
@@ -15,6 +15,7 @@ import {
   Keyboard,
   Layers,
   Mic,
+  Play,
   Search,
   Sparkles,
   Trash2,
@@ -28,6 +29,7 @@ import { parseCubeLut } from '../core/cubeLut';
 import {
   OtioClip,
   OtioTimeline,
+  OtioTransition,
   findClipById,
   getTimelineTracks,
   getTrackLayout,
@@ -52,18 +54,7 @@ import {
 } from '../core/speedRamp';
 import { getImportedAudioBuffer } from '../engine/audioEngine';
 
-interface PresetEffectsStudioProps {
-  timeline: OtioTimeline;
-  activeClip: OtioClip | null;
-  playheadFrame: number;
-  copiedAttributes: ClipAttributeSnapshot | null;
-  onCopyAttributes: (clip: OtioClip) => void;
-  onDispatch: (cmd: EditCommand) => void;
-  /** Compact mode fits smoothly inside Pro Inspector or Mobile drawer */
-  compact?: boolean;
-}
-
-type BrowserTab =
+export type PresetBrowserTab =
   | 'trending'
   | 'cinematic'
   | 'color'
@@ -72,6 +63,21 @@ type BrowserTab =
   | 'text'
   | 'audio'
   | 'custom';
+
+interface PresetEffectsStudioProps {
+  timeline: OtioTimeline;
+  activeClip: OtioClip | null;
+  playheadFrame: number;
+  copiedAttributes: ClipAttributeSnapshot | null;
+  onCopyAttributes: (clip: OtioClip) => void;
+  onDispatch: (cmd: EditCommand) => boolean | void;
+  onSeekFrame?: (frame: number) => void;
+  initialTab?: PresetBrowserTab;
+  /** Compact mode fits smoothly inside Pro Inspector or Mobile drawer */
+  compact?: boolean;
+}
+
+type BrowserTab = PresetBrowserTab;
 
 const CATEGORY_TABS: Array<{ id: BrowserTab; label: string }> = [
   { id: 'trending', label: 'Trending' },
@@ -99,14 +105,22 @@ export const PresetEffectsStudio: React.FC<PresetEffectsStudioProps> = ({
   copiedAttributes,
   onCopyAttributes,
   onDispatch,
+  onSeekFrame,
+  initialTab,
   compact = false,
 }) => {
-  const [activeCat, setActiveCat] = useState<BrowserTab>('trending');
+  const [activeCat, setActiveCat] = useState<BrowserTab>(initialTab || 'trending');
   const [searchQuery, setSearchQuery] = useState('');
   const [showTip, setShowTip] = useState(true);
   const [showProTools, setShowProTools] = useState(true);
   const [customName, setCustomName] = useState('');
   const [feedback, setFeedback] = useState<{ kind: 'info' | 'error'; text: string } | null>(null);
+
+  useEffect(() => {
+    if (initialTab) {
+      setActiveCat(initialTab);
+    }
+  }, [initialTab]);
 
   const settings = timeline.metadata['cutcraft.settings'];
   const customPresets = (timeline.metadata['ntkcutstudio.customPresets'] || []) as PresetDefinition[];
@@ -157,6 +171,23 @@ export const PresetEffectsStudio: React.FC<PresetEffectsStudioProps> = ({
     });
   }, [activeCat, searchQuery]);
 
+  const activeV1Transitions = useMemo(() => {
+    if (!v1Track) return [];
+    const layout = getTrackLayout(v1Track, settings.fps);
+    return layout
+      .filter((e) => e.item.OTIO_SCHEMA === 'Transition.1')
+      .map((e) => {
+        const tr = e.item as OtioTransition;
+        const totalFrames = Math.max(1, tr.in_offset.value + tr.out_offset.value);
+        const midFrame = Math.round(e.start.value + totalFrames / 2);
+        return {
+          transition: tr,
+          durationSec: Number((totalFrames / settings.fps).toFixed(2)),
+          midFrame,
+        };
+      });
+  }, [v1Track, settings.fps]);
+
   const handleApplyPreset = (preset: PresetDefinition) => {
     if (!activeClip) {
       setFeedback({
@@ -165,16 +196,39 @@ export const PresetEffectsStudio: React.FC<PresetEffectsStudioProps> = ({
       });
       return;
     }
-    onDispatch({ type: 'ADD_PRESET_TO_STACK', clipId: activeClip.id, preset });
+    const applied = onDispatch({
+      type: 'ADD_PRESET_TO_STACK',
+      clipId: activeClip.id,
+      preset,
+      playheadFrame,
+    });
+    if (applied === false) {
+      setFeedback({
+        kind: 'error',
+        text: 'Track is locked or clip could not be updated.',
+      });
+      return;
+    }
     setFeedback({
       kind: 'info',
-      text: `Stacked "${preset.name}" onto ${activeClip.name.replace(/_/g, ' ')}.`,
+      text:
+        preset.category === 'text'
+          ? `Applied text style "${preset.name}" to title overlay on V2.`
+          : `Stacked "${preset.name}" onto ${activeClip.name.replace(/_/g, ' ')}.`,
     });
   };
 
   const handleApplyTransition = (tr: TransitionPresetDefinition) => {
     if (!v1Track) return;
-    onDispatch({
+    const v1Clips = v1Track.children.filter((c) => c.OTIO_SCHEMA === 'Clip.2');
+    if (v1Clips.length < 2) {
+      setFeedback({
+        kind: 'error',
+        text: 'Transitions blend between 2 clips. Add another clip or Split your clip first!',
+      });
+      return;
+    }
+    const applied = onDispatch({
       type: 'APPLY_TRANSITION_PRESET',
       trackId: v1Track.id,
       afterClipId: activeClip?.id,
@@ -183,9 +237,31 @@ export const PresetEffectsStudio: React.FC<PresetEffectsStudioProps> = ({
       durationSec: tr.defaultDurationSec,
       audioSweep: tr.audioSweep,
     });
+    if (applied === false) {
+      setFeedback({
+        kind: 'error',
+        text: 'Place two clips back-to-back on V1 (no gap between them) to apply a transition.',
+      });
+      return;
+    }
+
+    // Auto-seek playhead right onto the cut midpoint so the user sees the transition live immediately!
+    const layout = getTrackLayout(v1Track, settings.fps);
+    const clipEntries = layout.filter((e) => e.item.OTIO_SCHEMA === 'Clip.2');
+    const selectedIdx = activeClip
+      ? clipEntries.findIndex((e) => e.item.id === activeClip.id)
+      : -1;
+    const cutClip =
+      selectedIdx >= 0 && selectedIdx < clipEntries.length - 1
+        ? clipEntries[selectedIdx]
+        : clipEntries[0];
+    if (cutClip && onSeekFrame) {
+      onSeekFrame(Math.max(0, cutClip.end.value - 2));
+    }
+
     setFeedback({
       kind: 'info',
-      text: `Applied "${tr.name}" (${tr.defaultDurationSec}s auto-fit) at the active cut.`,
+      text: `Applied "${tr.name}" (${tr.defaultDurationSec}s) & jumped playhead to cut preview.`,
     });
   };
 
@@ -518,6 +594,76 @@ export const PresetEffectsStudio: React.FC<PresetEffectsStudioProps> = ({
               </button>
             ))}
           </div>
+
+          {/* Active Transitions on V1: Preview, Adjust Duration, or Remove */}
+          {v1Track && activeV1Transitions.length > 0 && (
+            <div className="rounded-lg border border-amber-500/30 bg-[#191d26] p-2 space-y-1.5">
+              <div className="text-[10px] font-semibold text-amber-300">
+                Active Transitions on Timeline ({activeV1Transitions.length})
+              </div>
+              {activeV1Transitions.map(({ transition, durationSec, midFrame }) => (
+                <div
+                  key={transition.id}
+                  className="flex flex-col gap-1 rounded border border-[#2a3142] bg-[#12161f] p-1.5"
+                >
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span className="truncate text-[10.5px] font-medium text-white">
+                      {transition.name}
+                    </span>
+                    <div className="flex items-center gap-1 shrink-0">
+                      {onSeekFrame && (
+                        <button
+                          type="button"
+                          onClick={() => onSeekFrame(midFrame)}
+                          title="Jump playhead to preview this transition"
+                          className="inline-flex items-center gap-0.5 rounded bg-blue-600/25 px-1.5 py-0.5 text-[9.5px] font-medium text-blue-200 hover:bg-blue-600/40"
+                        >
+                          <Play className="w-2.5 h-2.5" /> Preview
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        aria-label={`Remove ${transition.name} transition`}
+                        onClick={() =>
+                          onDispatch({
+                            type: 'REMOVE_TRANSITION',
+                            trackId: v1Track.id,
+                            transitionId: transition.id,
+                          })
+                        }
+                        className="rounded p-0.5 text-[#8d96aa] hover:text-red-400"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-[9.5px] text-[#909bb0] shrink-0">Duration</span>
+                    <input
+                      type="range"
+                      aria-label={`${transition.name} duration`}
+                      min={0.2}
+                      max={2.0}
+                      step={0.1}
+                      value={Math.min(2.0, Math.max(0.2, durationSec))}
+                      onChange={(e) =>
+                        onDispatch({
+                          type: 'UPDATE_TRANSITION_DURATION',
+                          trackId: v1Track.id,
+                          transitionId: transition.id,
+                          durationSec: parseFloat(e.target.value),
+                        })
+                      }
+                      className="nle-slider flex-1"
+                    />
+                    <span className="font-mono-tabular text-[9.5px] text-amber-200 w-7 text-right">
+                      {durationSec.toFixed(1)}s
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 

@@ -623,3 +623,145 @@ export function createSeedTimeline(): OtioTimeline {
     },
   };
 }
+
+/**
+ * Create a clean, blank OTIO project ready for a user's own imported footage,
+ * photos, audio, slideshows, and titles.
+ */
+export function createBlankTimeline(options?: {
+  name?: string;
+  aspectRatio?: '16:9' | '9:16' | '1:1';
+  fps?: number;
+  includeStockBin?: boolean;
+}): OtioTimeline {
+  const fps = options?.fps || 30;
+  const aspectRatio = options?.aspectRatio || '16:9';
+  const width = aspectRatio === '9:16' ? 1080 : aspectRatio === '1:1' ? 1080 : 1920;
+  const height = aspectRatio === '9:16' ? 1920 : aspectRatio === '1:1' ? 1080 : 1080;
+  const id = `proj-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const name = (options?.name || 'Untitled Project').trim() || 'Untitled Project';
+
+  return {
+    OTIO_SCHEMA: 'Timeline.1',
+    id,
+    name,
+    global_start_time: zeroTime(fps),
+    tracks: {
+      OTIO_SCHEMA: 'Stack.1',
+      id: `root-stack-${id}`,
+      name: `${name.replace(/\s+/g, '_')}_Seq_01`,
+      children: [
+        {
+          OTIO_SCHEMA: 'Track.1',
+          id: 'track-v2',
+          name: 'Overlay / Titles',
+          kind: 'Video',
+          enabled: true,
+          effects: [],
+          markers: [],
+          children: [],
+          metadata: {
+            'cutcraft.track': {
+              code: 'V2',
+              locked: false,
+              muted: false,
+              solo: false,
+              syncLocked: true,
+              targetPatched: false,
+              volume: 1,
+              pan: 0,
+            },
+          },
+        },
+        {
+          OTIO_SCHEMA: 'Track.1',
+          id: 'track-v1',
+          name: 'Main Video',
+          kind: 'Video',
+          enabled: true,
+          effects: [],
+          markers: [],
+          children: [],
+          metadata: {
+            'cutcraft.track': {
+              code: 'V1',
+              locked: false,
+              muted: false,
+              solo: false,
+              syncLocked: true,
+              targetPatched: true,
+              volume: 1,
+              pan: 0,
+            },
+          },
+        },
+        {
+          OTIO_SCHEMA: 'Track.1',
+          id: 'track-a2',
+          name: 'SFX & Ambience',
+          kind: 'Audio',
+          enabled: true,
+          effects: [],
+          markers: [],
+          children: [],
+          metadata: {
+            'cutcraft.track': {
+              code: 'A2',
+              locked: false,
+              muted: false,
+              solo: false,
+              syncLocked: true,
+              targetPatched: false,
+              volume: 0.8,
+              pan: 0,
+            },
+          },
+        },
+        {
+          OTIO_SCHEMA: 'Track.1',
+          id: 'track-a1',
+          name: 'Main Audio / Music',
+          kind: 'Audio',
+          enabled: true,
+          effects: [],
+          markers: [],
+          children: [],
+          metadata: {
+            'cutcraft.track': {
+              code: 'A1',
+              locked: false,
+              muted: false,
+              solo: false,
+              syncLocked: true,
+              targetPatched: true,
+              volume: 1,
+              pan: 0,
+            },
+          },
+        },
+      ],
+      effects: [],
+      markers: [],
+      metadata: {},
+    },
+    metadata: {
+      'cutcraft.settings': {
+        fps,
+        width,
+        height,
+        aspectRatio,
+        previewResolution: '1/2',
+        useProxies: false,
+        snapEnabled: true,
+        linkSelection: true,
+        masterVolume: 0.92,
+        masterMuted: false,
+      },
+      'cutcraft.mediaBin': options?.includeStockBin ? createSeedMediaBin(fps) : [],
+      'cutcraft.transcript': [],
+      'cutcraft.markers': [],
+      'cutcraft.version': '1.0.0',
+    },
+  };
+}
+

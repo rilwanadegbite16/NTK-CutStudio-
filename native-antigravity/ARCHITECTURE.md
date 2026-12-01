@@ -1,35 +1,35 @@
-# CutCraft Studio — Native Rust + `wgpu` Antigravity Architecture Blueprint
+# NTK CutStudio — Native Rust + `wgpu` Antigravity Backend Architecture
 
-This directory is the direct native-port handoff scaffold for building CutCraft Studio as a **100% true native desktop & mobile NLE** in Antigravity — with **zero Electron, zero WebView, and zero Chromium wrappers**.
+This directory houses the compiled Rust + `wgpu` native NLE workspace (`nle-core`, `nle-render`, `nle-media`) with **zero Electron, zero WebView, and zero Chromium wrappers**, maintaining 1:1 wire and mathematical parity with the web reference kernel in `src/core/` and `src/engine/`.
 
 ## 1. Shared Rust Core (`crates/nle-core`)
 
-Every timeline invariant in the web/PWA prototype maps 1:1 to `nle-core`:
-- **`rational_time.rs`**: Exact `i64` tick/frame arithmetic (`RationalTime`, `TimeRange`) with `i128` cross-multiplication for NTSC fractional rates (`23.976`, `29.97`, `59.94`) and zero floating-point drift.
-- **`otio_model.rs`**: Serde-serializable OpenTimelineIO JSON tree (`Timeline.1` -> `Stack.1` -> `Track.1` -> `Clip.2` | `Gap.1` | `Transition.1` | nested `Stack.1`). Files exported as `.otio` from the browser PWA open directly in the native app without migration.
-- **`command_stack.rs`**: Deterministic `CommandStore` (`apply` / `undo` / `redo`) enforcing Dual-Mode zero-data-loss (`cutcraft.pro` vs `cutcraft.simple` namespaces) and implicit sync-lock across tracks on magnetic ripple edits.
+Pure Rust with zero GPU/DOM/FFmpeg dependencies (portable to desktop, mobile via UniFFI, and WASM):
+- **`rational_time.rs`**: Exact `i64` tick/frame arithmetic (`RationalTime`, `TimeRange`) with `i128` cross-multiplication for NTSC fractional rates (`23.976`, `29.97`, `59.94`), `48000` Hz audio, and `OTIO_SCHEMA` JSON round-tripping.
+- **`otio_model.rs`**: Serde-serializable `camelCase` OpenTimelineIO tree (`Timeline.1` -> `Stack.1` -> `Track.1` -> `Clip.2` | `Gap.1` | `Transition.1` | nested `Stack.1`), Dual-Mode namespaces (`cutcraft.pro` + `cutcraft.simple`), `ntkcutstudio.presetStack`, V2 Adjustment Layers, `compute_effective_clip_params`, and `evaluate_frame_plan`.
+- **`command_stack.rs`**: Deterministic `CommandStore` (`apply` / `undo` / `redo`) covering trimming, splitting, razor-all, roll/slip/rate-stretch, sync-lock ripple, Dual-Mode preservation, keyframes, preset stacks, adjustment layers, 12 transitions with auto-fit clamping, speed ramps, masks, watermark removal, markers, captions, and shortcut profiles.
+- **`cube_lut.rs`**: Strict 1D/3D `.cube` LUT parser (`LutError`), trilinear sampler (with NaN/Infinity/HDR clamping), and built-in procedural 9³ LUTs (`teal-orange`, `kodak-2383`, `fuji-eterna`, `bleach-bypass`).
+- **`preset_registry.rs`**: Built-in 12 rich transitions, visual/motion/audio presets, keyframed `evaluate_preset_stack()`, and `ntkcutstudio.preset-bundle.v1` JSON serialization/validation.
+- **`speed_ramp.rs` / `beat_detect.rs` / `audio_mix_plan.rs` / `watermark_removal.rs`**: Exact Rust ports of the web time-remapping integrator, spectral-flux beat detector, overlapping auto-ducking & anti-click envelope planner, and watermark region helpers.
 
-## 2. Native GPU Compositor (`crates/nle-render` + Shared WGSL Shaders)
+## 2. Native GPU Compositor (`crates/nle-render`)
 
-The production WGSL shader (`src/core/wgslPipeline.ts`) is mirrored 1:1 in **`crates/nle-render/shaders/compositor.wgsl`** with an identical 128-byte `#[repr(C)] CompositorUniforms` (`bytemuck::Pod`) buffer and 3D `Rgba8Unorm` LUT texture upload helper (`crates/nle-render/src/lib.rs`) using **`wgpu`**:
-- **Shared GPU Passes**: True trilinear 3D `.cube` LUT sampling (`textureSampleLevel` on `texture_3d<f32>`), 3-way Lift / Gamma / Gain color wheels, separable blur/glow & sharpen, procedural film grain, radial vignette, chromatic RGB split, feathered Shape/Linear/Radial masks (`circle`, `rectangle`, `linear` with invert), and transitions.
-- **Windows**: DirectX 12 / Vulkan backend (`wgpu::Backends::DX12 | VULKAN`)
-- **Linux**: Vulkan backend (`wgpu::Backends::VULKAN`)
-- **macOS / iOS**: Metal backend (`wgpu::Backends::METAL`)
-- **Android**: Vulkan / GLES3 backend (`wgpu::Backends::VULKAN`)
-- **Zero-Copy Frame Upload**: Hardware-decoded NV12 / P010 surfaces map directly to external `wgpu::Texture` planes (D3D11/DX12 shared handle on Windows, `IOSurface` / `CVPixelBuffer` on Apple, `AHardwareBuffer` on Android, DMA-BUF on Linux) with a single YUV-to-RGB + color-grade WGSL pass.
+Built on `wgpu` 24 + `bytemuck` + `naga` + `pollster`:
+- **`shaders/compositor.wgsl`**: 1:1 mirror of `src/core/wgslPipeline.ts` with exact 128-byte `#[repr(C)] CompositorUniforms`, half-texel 3D LUT trilinear sampling (`texture_3d<f32>`), sub-LSB triangular anti-banding dither, 3-way Lift/Gamma/Gain wheels, glow/sharpen, film grain, vignette, RGB split, feathered masks, and optical transitions.
+- **`shaders/transition_composite.wgsl`**: Dual-layer transition & blend-mode shader implementing all 12 rich transitions (`SMPTE_Dissolve`, `Dip_To_Black`, `Dip_To_White`, `Wipe_Left`, `Slide_Push`, `Smooth_Zoom`, `Whip_Spin`, `Flip_3D`, `Light_Leak`, `Film_Burn`, `Glitch_RGB`, `Audio_Sweep`), layer blend modes (`normal`, `screen`, `multiply`, `overlay`, `soft-light`), and watermark border-inpaint.
+- **`src/pipeline.rs`**: Real `WgpuCompositor` supporting both headless export/testing (`new_headless`) and native OS surfaces (`from_device`), cached 3D LUT texture uploads, 256-byte `COPY_BYTES_PER_ROW_ALIGNMENT` staging readback, and graceful `RenderError::NoAdapter` / `DeviceRequest` handling.
 
-## 3. Native Media Decode, Audio Clock & Export Pipeline
+## 3. Native Media Decode, Offline Audio Mixdown & Export (`crates/nle-media`)
 
-Replace browser `WebCodecs` + `Web Audio API` adapters with hardware-accelerated native crates behind the exact same `MediaDecoder`, `AudioEngine`, and `MediaExporter` traits:
-- **Decode / Mux / Export**: `ffmpeg-next` (libavformat/libavcodec) configured with hardware accel (`d3d11va` / `nvdec` on Windows, `vaapi` on Linux, `VideoToolbox` on macOS/iOS, `MediaCodec` on Android).
-- **Audio Clock & Mixer**: `cpal` + lock-free `ringbuf` real-time audio callback thread acting as the master playback clock; video frames pace strictly against the sample-accurate audio presentation timestamp.
-- **Background Proxy Generator**: Dedicated `rayon` / `tokio` worker pool transcoding 4K/8K camera originals to 720p intra-frame proxies in the OS cache directory while export always binds the full-resolution `target_url`.
+- **`codec.rs`**: Hardware acceleration probing (`VideoToolbox`, `NVENC`, `VAAPI`, `MediaCodec`, `Software`) and `resolve_native_export_plan()` mirroring `src/core/codecNegotiation.ts` (including transparent MP4/AAC -> WebM/Opus fallback).
+- **`audio_mixdown.rs`**: Pure Rust 48kHz stereo `f32` PCM offline mixdown engine applying overlapping dialogue auto-ducking, 12ms anti-click micro-fades, speed-ramp resampling, 4-stage biquad HPF/3-band EQ, soft-knee compressor, master limiter, and 16-bit RIFF/WAV encoding.
+- **`pipeline.rs`**: Clean `MediaDecoder` & `MediaEncoder` traits with a working `FfmpegCliBackend` (works out of the box with system `ffmpeg`/`ffprobe`) plus an optional `--features ffmpeg-native` gate for direct `libavformat`/`libavcodec` zero-copy C-API integration.
 
-## 4. True Native OS & Mobile UI Toolkits (No Browser Wrappers)
+## 4. Verification Commands
 
-Expose `nle-core` + `nle-gpu` via **UniFFI** (Swift/Kotlin bindings) or direct Rust native UI crates, embedding a native `wgpu::Surface` viewport directly inside the platform window:
-- **Windows**: WinUI 3 (`windows-rs`) or **Slint / GPUI / Iced** with native Win32 SwapChainPanel hosting `wgpu`.
-- **Linux**: **GTK4 + libadwaita** (`gtk4-rs`) or **COSMIC / Iced** with Wayland subsurface hosting `wgpu`.
-- **iOS / iPadOS / macOS**: **SwiftUI + AppKit/UIKit** calling `nle-core` over UniFFI and hosting `CAMetalLayer` bound directly to `wgpu`.
-- **Android**: **Jetpack Compose** calling `nle-core` over UniFFI/JNI and hosting `SurfaceView` (`ANativeWindow`) bound directly to `wgpu`.
+```bash
+cd native-antigravity
+cargo check --workspace --all-targets
+cargo test --workspace
+cargo check --workspace --all-features
+```

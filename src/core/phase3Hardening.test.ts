@@ -84,6 +84,28 @@ test('resolveExportPlan gracefully falls back from MP4 to WebM (VP9 + Opus) when
   assert.match(plan.fallbackReason || '', /AAC/i);
 });
 
+test('resolveExportPlan prefers VP9 Level 4.1 (vp09.00.41.08) over Level 1.0 when both are supported', () => {
+  const support: CodecSupportMatrix = {
+    hasWebCodecsVideo: true,
+    hasWebCodecsAudio: true,
+    video: {
+      'avc1.42001f': true,
+      'vp09.00.41.08': true,
+      'vp09.00.10.08': true,
+      vp8: true,
+    },
+    audio: {
+      'mp4a.40.2': false,
+      opus: true,
+    },
+  };
+  const plan = resolveExportPlan('mp4', support, true);
+  assert.ok(plan);
+  assert.equal(plan.resolvedContainer, 'webm');
+  assert.equal(plan.videoCodec, 'vp09.00.41.08');
+  assert.equal(plan.audioCodec, 'opus');
+});
+
 test('resolveExportPlan handles video-only MP4 fallback when AudioEncoder is unavailable', () => {
   const support: CodecSupportMatrix = {
     hasWebCodecsVideo: true,

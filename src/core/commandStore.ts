@@ -30,6 +30,7 @@ import {
   PreviewResolution,
   SafeZonePreset,
   SimpleClipModifiers,
+  TextOverlayStyle,
   TrackHeaderState,
   TrackKind,
   TranscriptSegment,
@@ -41,6 +42,7 @@ import {
   getTimelineTracks,
   getTrackLayout,
 } from './otioSchema';
+import { WatermarkRemovalRegion, clampWatermarkRegion } from './watermarkRemoval';
 import {
   RationalTime,
   TimeRange,
@@ -287,6 +289,7 @@ export type EditCommand =
       type: 'ADD_PRESET_TO_STACK';
       clipId: string;
       preset: PresetDefinition;
+      playheadFrame?: number;
     }
   | {
       type: 'UPDATE_PRESET_STACK_ITEM';
@@ -406,6 +409,37 @@ export type EditCommand =
   | {
       type: 'DELETE_CAPTION_BLOCK';
       segmentId: string;
+    }
+  | {
+      type: 'ADD_WATERMARK_REMOVAL';
+      clipId: string;
+      region: WatermarkRemovalRegion;
+    }
+  | {
+      type: 'UPDATE_WATERMARK_REMOVAL';
+      clipId: string;
+      regionId: string;
+      patch: Partial<WatermarkRemovalRegion>;
+    }
+  | {
+      type: 'REMOVE_WATERMARK_REMOVAL';
+      clipId: string;
+      regionId: string;
+    }
+  | {
+      type: 'CLEAR_WATERMARK_REMOVALS';
+      clipId: string;
+    }
+  | {
+      type: 'UPDATE_TEXT_OVERLAY';
+      clipId: string;
+      patch: Partial<TextOverlayStyle>;
+    }
+  | {
+      type: 'UPDATE_TRANSITION_DURATION';
+      trackId: string;
+      transitionId: string;
+      durationSec: number;
     }
   | {
       type: 'REPLACE_TIMELINE';
@@ -1772,7 +1806,87 @@ export function executeCommand(
       if (!found || found.track.metadata['cutcraft.track'].locked) {
         return { next: current, changed: false, label: 'Add Preset' };
       }
-      const existing = found.clip.metadata['ntkcutstudio.presetStack'] || [];
+
+      let targetClip = found.clip;
+
+      // If applying a Text Style preset while a non-text video clip is selected,
+      // apply it to an existing V2 text overlay or auto-create a styled Text Overlay clip on V2
+      // so the user immediately sees the styled text on screen!
+      if (cmd.preset.category === 'text' && !targetClip.metadata['cutcraft.pro'].textOverlay) {
+        const v2 =
+          tracks.find((t) => t.kind === 'Video' && t.metadata['cutcraft.track'].code === 'V2') ||
+          tracks.find((t) => t.kind === 'Video' && t.id !== found.track.id);
+        if (v2 && !v2.metadata['cutcraft.track'].locked) {
+          const layout = getTrackLayout(v2, fps);
+          const refFrame = cmd.playheadFrame ?? found.startFrame;
+          const activeTextEntry =
+            layout.find(
+              (e) =>
+                e.item.OTIO_SCHEMA === 'Clip.2' &&
+                Boolean(e.item.metadata['cutcraft.pro'].textOverlay) &&
+                refFrame >= e.start.value &&
+                refFrame < e.end.value
+            ) ||
+            layout.find(
+              (e) =>
+                e.item.OTIO_SCHEMA === 'Clip.2' &&
+                Boolean(e.item.metadata['cutcraft.pro'].textOverlay)
+            );
+          if (activeTextEntry && activeTextEntry.item.OTIO_SCHEMA === 'Clip.2') {
+            targetClip = activeTextEntry.item;
+          } else {
+            const durFrames = Math.max(fps * 3, Math.min(fps * 5, found.clip.source_range.duration.value));
+            const titleId = nextId('txt');
+            const titleMedia: MediaReference = {
+              OTIO_SCHEMA: 'GeneratorReference.1',
+              id: `${titleId}-ref`,
+              name: cmd.preset.name,
+              target_url: 'generator://text-style',
+              available_range: timeRange(zeroTime(fps), rationalTime(durFrames, fps)),
+              media_kind: 'text',
+              width: next.metadata['cutcraft.settings'].width,
+              height: next.metadata['cutcraft.settings'].height,
+              fps,
+              binFolder: 'Graphics',
+              metadata: {},
+            };
+            const proMeta = defaultProMetadata({
+              hasProEdits: true,
+              textOverlay: {
+                text: 'YOUR TITLE HERE',
+                fontSize: cmd.preset.params.textFontSize ?? 52,
+                color: cmd.preset.params.textColor ?? '#ffffff',
+                backgroundColor: cmd.preset.params.textBgColor ?? 'rgba(15, 23, 42, 0.72)',
+                positionY: cmd.preset.params.textPositionY ?? 0.78,
+                fontWeight: 700,
+              },
+            });
+            const simpleMeta = defaultSimpleModifiers();
+            const newTextClip: OtioClip = {
+              OTIO_SCHEMA: 'Clip.2',
+              id: titleId,
+              name: `${cmd.preset.name} Title`,
+              media_reference: titleMedia,
+              source_range: timeRange(zeroTime(fps), rationalTime(durFrames, fps)),
+              effects: [],
+              markers: [],
+              enabled: true,
+              metadata: {
+                'cutcraft.pro': proMeta,
+                'cutcraft.simple': simpleMeta,
+                'cutcraft.sync': { role: 'overlay' },
+                'cutcraft.colorTag': 'amber',
+                'ntkcutstudio.pro': proMeta,
+                'ntkcutstudio.simple': simpleMeta,
+              },
+            };
+            insertClipAtFrame(v2, newTextClip, Math.max(0, Math.round(refFrame)), fps);
+            targetClip = newTextClip;
+          }
+        }
+      }
+
+      const existing = targetClip.metadata['ntkcutstudio.presetStack'] || [];
       const itemsToAdd: PresetStackItem[] =
         cmd.preset.bundledStack && cmd.preset.bundledStack.length > 0
           ? cmd.preset.bundledStack.map((item) => ({
@@ -1781,13 +1895,13 @@ export function executeCommand(
             }))
           : [createPresetStackItemFromDef(cmd.preset, nextId('s'))];
 
-      found.clip.metadata['ntkcutstudio.presetStack'] = [...existing, ...itemsToAdd];
-      found.clip.metadata['cutcraft.pro'].hasProEdits = true;
-      found.clip.metadata['ntkcutstudio.pro'] = found.clip.metadata['cutcraft.pro'];
+      targetClip.metadata['ntkcutstudio.presetStack'] = [...existing, ...itemsToAdd];
+      targetClip.metadata['cutcraft.pro'].hasProEdits = true;
+      targetClip.metadata['ntkcutstudio.pro'] = targetClip.metadata['cutcraft.pro'];
 
-      // Also apply text preset styling directly if this clip is a text/caption overlay
-      if (cmd.preset.category === 'text' && found.clip.metadata['cutcraft.pro'].textOverlay) {
-        const to = found.clip.metadata['cutcraft.pro'].textOverlay;
+      // Also apply text preset styling directly if target clip is a text/caption overlay
+      if (cmd.preset.category === 'text' && targetClip.metadata['cutcraft.pro'].textOverlay) {
+        const to = targetClip.metadata['cutcraft.pro'].textOverlay;
         if (cmd.preset.params.textFontSize) to.fontSize = cmd.preset.params.textFontSize;
         if (cmd.preset.params.textColor) to.color = cmd.preset.params.textColor;
         if (cmd.preset.params.textBgColor) to.backgroundColor = cmd.preset.params.textBgColor;
@@ -2205,6 +2319,133 @@ export function executeCommand(
         return { next: current, changed: false, label: 'Delete Caption' };
       }
       return executeCommand(next, { type: 'AI_APPLY_CAPTIONS', segments: filtered });
+    }
+
+    case 'ADD_WATERMARK_REMOVAL': {
+      const found = findClipById(next, cmd.clipId);
+      if (!found || found.track.metadata['cutcraft.track'].locked) {
+        return { next: current, changed: false, label: 'Add Watermark Removal' };
+      }
+      const pro = found.clip.metadata['cutcraft.pro'];
+      const list = [...(pro.watermarkRemovals || [])];
+      list.push(clampWatermarkRegion({ ...cmd.region, id: cmd.region.id || nextId('wm') }));
+      pro.watermarkRemovals = list;
+      pro.hasProEdits = true;
+      found.clip.metadata['ntkcutstudio.pro'] = pro;
+      return {
+        next,
+        changed: true,
+        label: `Remove Watermark (${cmd.region.label || cmd.region.mode})`,
+      };
+    }
+
+    case 'UPDATE_WATERMARK_REMOVAL': {
+      const found = findClipById(next, cmd.clipId);
+      if (!found || found.track.metadata['cutcraft.track'].locked) {
+        return { next: current, changed: false, label: 'Update Watermark Removal' };
+      }
+      const pro = found.clip.metadata['cutcraft.pro'];
+      const list = pro.watermarkRemovals || [];
+      const idx = list.findIndex((r) => r.id === cmd.regionId);
+      if (idx < 0) return { next: current, changed: false, label: 'Update Watermark Removal' };
+      list[idx] = clampWatermarkRegion({ ...list[idx], ...cmd.patch });
+      pro.watermarkRemovals = [...list];
+      pro.hasProEdits = true;
+      found.clip.metadata['ntkcutstudio.pro'] = pro;
+      return {
+        next,
+        changed: true,
+        label: `Adjust Watermark Area`,
+      };
+    }
+
+    case 'REMOVE_WATERMARK_REMOVAL': {
+      const found = findClipById(next, cmd.clipId);
+      if (!found || found.track.metadata['cutcraft.track'].locked) {
+        return { next: current, changed: false, label: 'Delete Watermark Area' };
+      }
+      const pro = found.clip.metadata['cutcraft.pro'];
+      const prev = pro.watermarkRemovals || [];
+      const filtered = prev.filter((r) => r.id !== cmd.regionId);
+      if (filtered.length === prev.length) {
+        return { next: current, changed: false, label: 'Delete Watermark Area' };
+      }
+      pro.watermarkRemovals = filtered;
+      found.clip.metadata['ntkcutstudio.pro'] = pro;
+      return { next, changed: true, label: 'Remove Watermark Area' };
+    }
+
+    case 'CLEAR_WATERMARK_REMOVALS': {
+      const found = findClipById(next, cmd.clipId);
+      if (!found || found.track.metadata['cutcraft.track'].locked) {
+        return { next: current, changed: false, label: 'Clear Watermark Removals' };
+      }
+      const pro = found.clip.metadata['cutcraft.pro'];
+      if (!pro.watermarkRemovals || pro.watermarkRemovals.length === 0) {
+        return { next: current, changed: false, label: 'Clear Watermark Removals' };
+      }
+      pro.watermarkRemovals = [];
+      found.clip.metadata['ntkcutstudio.pro'] = pro;
+      return { next, changed: true, label: 'Clear Watermark Removals' };
+    }
+
+    case 'UPDATE_TEXT_OVERLAY': {
+      const found = findClipById(next, cmd.clipId);
+      if (!found || found.track.metadata['cutcraft.track'].locked) {
+        return { next: current, changed: false, label: 'Edit Text Overlay' };
+      }
+      const pro = found.clip.metadata['cutcraft.pro'];
+      const base: TextOverlayStyle = pro.textOverlay || {
+        text: found.clip.name || 'Title',
+        fontSize: 46,
+        color: '#ffffff',
+        backgroundColor: 'rgba(15, 23, 42, 0.72)',
+        positionY: 0.8,
+        fontWeight: 700,
+      };
+      pro.textOverlay = {
+        ...base,
+        ...cmd.patch,
+        fontSize: Math.max(16, Math.min(120, Math.round(cmd.patch.fontSize ?? base.fontSize))),
+        positionY: Math.max(0.08, Math.min(0.94, cmd.patch.positionY ?? base.positionY)),
+      };
+      if (cmd.patch.text !== undefined) {
+        found.clip.name = cmd.patch.text.trim().slice(0, 40) || 'Title';
+      }
+      pro.hasProEdits = true;
+      found.clip.metadata['ntkcutstudio.pro'] = pro;
+      return { next, changed: true, label: 'Edit Text Style' };
+    }
+
+    case 'UPDATE_TRANSITION_DURATION': {
+      const track = getTrack(cmd.trackId);
+      if (!track || track.metadata['cutcraft.track'].locked) {
+        return { next: current, changed: false, label: 'Update Transition Duration' };
+      }
+      const idx = track.children.findIndex(
+        (c) => c.OTIO_SCHEMA === 'Transition.1' && c.id === cmd.transitionId
+      );
+      if (idx < 0) return { next: current, changed: false, label: 'Update Transition Duration' };
+      const tr = track.children[idx] as OtioTransition;
+      const prevClip = track.children[idx - 1];
+      const nextClip = track.children[idx + 1];
+      const maxFromNeighbors =
+        prevClip?.OTIO_SCHEMA === 'Clip.2' && nextClip?.OTIO_SCHEMA === 'Clip.2'
+          ? Math.max(
+              8,
+              Math.floor(
+                Math.min(
+                  prevClip.source_range.duration.value,
+                  nextClip.source_range.duration.value
+                ) * 0.45
+              )
+            )
+          : Math.round(fps * 3);
+      const desired = Math.max(8, Math.min(maxFromNeighbors, Math.round(cmd.durationSec * fps)));
+      const half = Math.max(4, Math.floor(desired / 2));
+      tr.in_offset = rationalTime(half, fps);
+      tr.out_offset = rationalTime(desired - half, fps);
+      return { next, changed: true, label: `Transition Duration (${cmd.durationSec.toFixed(1)}s)` };
     }
   }
 }

@@ -18,7 +18,7 @@ import {
   resolveExportPlan,
 } from '../core/codecNegotiation';
 
-const MAX_ENCODE_QUEUE = 6;
+const MAX_ENCODE_QUEUE = 4;
 const MAX_DECODE_QUEUE = 4;
 
 interface EncodeInitMsg {
@@ -656,15 +656,29 @@ self.onmessage = async (event: MessageEvent<WorkerInbound>) => {
         ])
       );
       const videoSupport: Partial<Record<VideoCodecCandidate, boolean>> = {};
+      const videoUseRealtime: Partial<Record<VideoCodecCandidate, boolean>> = {};
       for (const candidate of uniqueVideoCodecs) {
-        const support = await VideoEncoder.isConfigSupported({
+        const baseCfg: VideoEncoderConfig = {
           codec: candidate,
           width: msg.width,
           height: msg.height,
           bitrate: msg.bitrate,
           framerate: msg.fps,
+        };
+        const rtSupport = await VideoEncoder.isConfigSupported({
+          ...baseCfg,
+          latencyMode: 'realtime',
         }).catch(() => ({ supported: false }));
-        videoSupport[candidate] = Boolean(support.supported);
+        if (rtSupport.supported) {
+          videoSupport[candidate] = true;
+          videoUseRealtime[candidate] = true;
+        } else {
+          const fallbackSupport = await VideoEncoder.isConfigSupported(baseCfg).catch(() => ({
+            supported: false,
+          }));
+          videoSupport[candidate] = Boolean(fallbackSupport.supported);
+          videoUseRealtime[candidate] = false;
+        }
       }
 
       const hasAudioEncoder = typeof AudioEncoder !== 'undefined';
@@ -780,6 +794,7 @@ self.onmessage = async (event: MessageEvent<WorkerInbound>) => {
         height: msg.height,
         bitrate: msg.bitrate,
         framerate: msg.fps,
+        ...(videoUseRealtime[selectedCodec] ? { latencyMode: 'realtime' as const } : {}),
       });
 
       if (selectedAudioCodec && hasAudioEncoder) {

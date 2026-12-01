@@ -1,10 +1,13 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeftRight,
   Captions,
+  Eraser,
   Film,
   Images,
   Mic,
   Music,
+  Palette,
   Pause,
   Play,
   Plus,
@@ -12,6 +15,7 @@ import {
   Scissors,
   Sparkles,
   Trash2,
+  Type,
   Upload,
   Video,
   Volume2,
@@ -25,6 +29,7 @@ import {
   OtioClip,
   OtioTimeline,
   SafeZonePreset,
+  SimpleClipModifiers,
   computeEffectiveClipParams,
   findClipById,
   getTimelineDuration,
@@ -37,6 +42,8 @@ import { getMediaThumbnailDataUrl } from '../engine/syntheticFootage';
 import { PresetEffectsStudio } from './PresetEffectsStudio';
 import { ProgramMonitor } from './ProgramMonitor';
 import { SlideshowCreator } from './SlideshowCreator';
+import { TextStyleEditor } from './TextStyleEditor';
+import { WatermarkRemoverPanel } from './WatermarkRemoverPanel';
 
 interface SimpleWorkspaceProps {
   timeline: OtioTimeline;
@@ -48,12 +55,24 @@ interface SimpleWorkspaceProps {
   onSelectClip: (clipId: string | null) => void;
   onSeekFrame: (frame: number) => void;
   onTogglePlay: () => void;
-  onDispatch: (cmd: EditCommand) => void;
+  onDispatch: (cmd: EditCommand) => boolean | void;
   onImportFiles: (files: FileList | null) => Promise<MediaReference[]>;
   onOpenExport: () => void;
 }
 
-type LeftTab = 'media' | 'slideshow' | 'captions' | 'music' | 'effects';
+type LeftTab = 'media' | 'styles' | 'transitions' | 'clean' | 'captions' | 'slideshow' | 'music';
+
+const SIMPLE_STYLE_PRESETS: Array<{
+  id: SimpleClipModifiers['stylePreset'];
+  label: string;
+  swatch: string;
+}> = [
+  { id: 'original', label: 'Original', swatch: 'from-zinc-600 to-zinc-800' },
+  { id: 'cinematic', label: 'Cinematic', swatch: 'from-amber-600 to-cyan-900' },
+  { id: 'warm-vlog', label: 'Warm Vlog', swatch: 'from-orange-500 to-amber-700' },
+  { id: 'noir', label: 'Film Noir', swatch: 'from-zinc-300 to-zinc-950' },
+  { id: 'vivid', label: 'Vivid Pop', swatch: 'from-pink-500 to-indigo-600' },
+];
 
 export const SimpleWorkspace: React.FC<SimpleWorkspaceProps> = ({
   timeline,
@@ -107,6 +126,52 @@ export const SimpleWorkspace: React.FC<SimpleWorkspaceProps> = ({
   const activeClipEff = activeClip ? computeEffectiveClipParams(activeClip, 0) : null;
   const activeClipPro = activeClip?.metadata['cutcraft.pro'] || null;
   const activeClipSimple = activeClip?.metadata['cutcraft.simple'] || null;
+
+  // Target video clip for Watermark Remover & Quick Video Styles (prefers selected video/image clip, else V1 under playhead)
+  const activeVideoClip: OtioClip | null = useMemo(() => {
+    if (
+      activeClip &&
+      (activeClip.media_reference.media_kind === 'video' ||
+        activeClip.media_reference.media_kind === 'image')
+    ) {
+      return activeClip;
+    }
+    const underPlayhead = v1Layout.find(
+      (e) =>
+        e.item.OTIO_SCHEMA === 'Clip.2' &&
+        playheadFrame >= e.start.value &&
+        playheadFrame < e.start.value + e.duration.value
+    );
+    if (underPlayhead && underPlayhead.item.OTIO_SCHEMA === 'Clip.2') {
+      return underPlayhead.item;
+    }
+    const firstV1 = v1Layout.find((e) => e.item.OTIO_SCHEMA === 'Clip.2');
+    return firstV1 && firstV1.item.OTIO_SCHEMA === 'Clip.2' ? firstV1.item : null;
+  }, [activeClip, v1Layout, playheadFrame]);
+
+  // Target text overlay clip for Text & Style Editor
+  const activeTextClip: OtioClip | null = useMemo(() => {
+    if (activeClip?.metadata['cutcraft.pro'].textOverlay) {
+      return activeClip;
+    }
+    const underPlayhead = v2Layout.find(
+      (e) =>
+        e.item.OTIO_SCHEMA === 'Clip.2' &&
+        Boolean(e.item.metadata['cutcraft.pro'].textOverlay) &&
+        playheadFrame >= e.start.value &&
+        playheadFrame < e.start.value + e.duration.value
+    );
+    if (underPlayhead && underPlayhead.item.OTIO_SCHEMA === 'Clip.2') {
+      return underPlayhead.item;
+    }
+    const firstText = v2Layout.find(
+      (e) => e.item.OTIO_SCHEMA === 'Clip.2' && Boolean(e.item.metadata['cutcraft.pro'].textOverlay)
+    );
+    return firstText && firstText.item.OTIO_SCHEMA === 'Clip.2' ? firstText.item : null;
+  }, [activeClip, v2Layout, playheadFrame]);
+
+  const activeWatermarkCount =
+    activeVideoClip?.metadata['cutcraft.pro'].watermarkRemovals?.length || 0;
 
   const mediaBin = timeline.metadata['cutcraft.mediaBin'];
   const videoMedia = mediaBin.filter((m) => m.media_kind === 'video' || m.media_kind === 'image');
@@ -210,24 +275,140 @@ export const SimpleWorkspace: React.FC<SimpleWorkspaceProps> = ({
     });
   };
 
+  const handleAddStyledTitle = () => {
+    const targetTrack = v2 || v1;
+    if (!targetTrack) return;
+    onDispatch({
+      type: 'ADD_CLIP',
+      trackId: targetTrack.id,
+      media: {
+        OTIO_SCHEMA: 'GeneratorReference.1',
+        id: `txt-${Date.now()}`,
+        name: 'Title Card',
+        target_url: 'generator://title',
+        available_range: {
+          start_time: rationalTime(0, fps),
+          duration: rationalTime(fps * 5, fps),
+        },
+        media_kind: 'text',
+        width: settings.width,
+        height: settings.height,
+        fps,
+        binFolder: 'Graphics',
+        metadata: {},
+      },
+      insertAtFrame: playheadFrame,
+      role: 'overlay',
+      textOverlayText: 'New Title Overlay',
+    });
+    setAiStatusText('Added styled title overlay at playhead.');
+  };
+
+  const handleSplitAtPlayhead = () => {
+    // Prefer the selected clip if the playhead lies strictly inside it; otherwise find the clip under the playhead
+    let targetTrackId: string | null = null;
+    let targetClipId: string | null = null;
+    let targetName = '';
+
+    if (activeClip) {
+      const found = findClipById(timeline, activeClip.id);
+      if (
+        found &&
+        !found.track.metadata['cutcraft.track'].locked &&
+        playheadFrame > found.startFrame &&
+        playheadFrame < found.startFrame + found.clip.source_range.duration.value
+      ) {
+        targetTrackId = found.track.id;
+        targetClipId = found.clip.id;
+        targetName = found.clip.name;
+      }
+    }
+
+    if (!targetClipId) {
+      const orderedTracks = [v1, v2, a1, ...tracks].filter(
+        (t, idx, arr): t is NonNullable<typeof t> => Boolean(t) && arr.indexOf(t) === idx
+      );
+      for (const track of orderedTracks) {
+        if (track.metadata['cutcraft.track'].locked) continue;
+        const layout = getTrackLayout(track, fps);
+        const match = layout.find(
+          (e) =>
+            e.item.OTIO_SCHEMA === 'Clip.2' &&
+            playheadFrame > e.start.value &&
+            playheadFrame < e.start.value + e.duration.value
+        );
+        if (match && match.item.OTIO_SCHEMA === 'Clip.2') {
+          targetTrackId = track.id;
+          targetClipId = match.item.id;
+          targetName = match.item.name;
+          break;
+        }
+      }
+    }
+
+    if (!targetTrackId || !targetClipId) {
+      setAiStatusText('Move the red playhead inside a clip to split it.');
+      return;
+    }
+
+    const ok = onDispatch({
+      type: 'SPLIT_CLIP',
+      trackId: targetTrackId,
+      clipId: targetClipId,
+      splitFrame: playheadFrame,
+    });
+    if (ok === false) {
+      setAiStatusText('Could not split — move the playhead away from the clip edge.');
+    } else {
+      setAiStatusText(`Split ${targetName.replace(/_/g, ' ')} at ${toTimecode(rationalTime(playheadFrame, fps), true)}.`);
+    }
+  };
+
+  const handleRippleDeleteSelected = () => {
+    if (!activeClip) {
+      setAiStatusText('Select a clip on the timeline first.');
+      return;
+    }
+    const found = findClipById(timeline, activeClip.id);
+    if (!found) return;
+    const isPrimary = found.track.metadata['cutcraft.track'].code === 'V1';
+    const ok = onDispatch({
+      type: 'REMOVE_CLIP',
+      trackId: found.track.id,
+      clipId: found.clip.id,
+      ripple: isPrimary,
+      enforceSyncLock: isPrimary,
+    });
+    if (ok === false) {
+      setAiStatusText('Track is locked — unlock it in Pro Mode to delete.');
+    } else {
+      onSelectClip(null);
+      setAiStatusText(
+        `${isPrimary ? 'Ripple deleted' : 'Removed'} ${found.clip.name.replace(/_/g, ' ')}.`
+      );
+    }
+  };
+
   const playheadPx = (playheadFrame / fps) * zoomPxPerSec;
 
   return (
     <div className="flex flex-col flex-1 min-h-0 bg-[#141519] text-[#e5e7ef] overflow-hidden">
       {/* UPPER STAGE: Left Media/AI Sidebar + Right Program Monitor & Macro Bar */}
       <div className="flex flex-1 min-h-0 overflow-hidden">
-        {/* Left Vertical Icon Rail (matching reference 1) */}
+        {/* Left Vertical Icon Rail */}
         <nav
           aria-label="Simple Mode tool categories"
-          className="w-[68px] shrink-0 bg-[#18191e] border-r border-[#262933] flex flex-col items-center py-2.5 gap-1.5"
+          className="w-[70px] shrink-0 bg-[#18191e] border-r border-[#262933] flex flex-col items-center py-2 gap-1 overflow-y-auto"
         >
           {(
             [
               { id: 'media', label: 'Media', icon: Film },
+              { id: 'styles', label: 'Styles', icon: Palette },
+              { id: 'transitions', label: 'Transitions', icon: ArrowLeftRight },
+              { id: 'clean', label: 'Clean', icon: Eraser },
+              { id: 'captions', label: 'Text', icon: Type },
               { id: 'slideshow', label: 'Slideshow', icon: Images },
-              { id: 'captions', label: 'Captions', icon: Captions },
               { id: 'music', label: 'Music', icon: Music },
-              { id: 'effects', label: 'Effects', icon: Sparkles },
             ] as const
           ).map(({ id, label, icon: Icon }) => {
             const active = leftTab === id;
@@ -236,14 +417,14 @@ export const SimpleWorkspace: React.FC<SimpleWorkspaceProps> = ({
                 key={id}
                 type="button"
                 onClick={() => setLeftTab(id)}
-                className={`relative w-[58px] py-2 rounded-lg flex flex-col items-center gap-1 text-[9.5px] leading-tight font-medium transition-colors ${
+                className={`relative w-[60px] py-1.5 rounded-lg flex flex-col items-center gap-0.5 text-[9.5px] leading-tight font-medium transition-colors ${
                   active
                     ? 'bg-[#252833] text-white'
                     : 'text-[#8e95a6] hover:text-white hover:bg-[#20222b]'
                 }`}
               >
                 {active && (
-                  <span className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r bg-blue-500" />
+                  <span className="absolute left-0 top-1.5 bottom-1.5 w-[3px] rounded-r bg-blue-500" />
                 )}
                 <Icon className="w-4 h-4" />
                 <span>{label}</span>
@@ -252,31 +433,31 @@ export const SimpleWorkspace: React.FC<SimpleWorkspaceProps> = ({
           })}
         </nav>
 
-        {/* Left Media / Slideshow / Captions / Music / Effects Drawer + AI Tools */}
-        <aside className="w-[300px] lg:w-[336px] shrink-0 bg-[#1c1e24] border-r border-[#272a35] flex flex-col min-h-0 overflow-hidden">
-          {/* Sub-tabs header matching reference 1 */}
-          <div className="flex items-center justify-between px-3 pt-2.5 pb-2 border-b border-[#272b36]">
-            <div className="flex items-center gap-2.5 overflow-x-auto">
-              {(['media', 'slideshow', 'captions', 'music', 'effects'] as const).map((t) => (
-                <button
-                  key={t}
-                  type="button"
-                  onClick={() => setLeftTab(t)}
-                  className={`pb-1 text-xs font-medium capitalize border-b-2 transition-colors whitespace-nowrap ${
-                    leftTab === t
-                      ? 'border-blue-500 text-white'
-                      : 'border-transparent text-[#8b93a5] hover:text-white'
-                  }`}
-                >
-                  {t}
-                </button>
-              ))}
-            </div>
+        {/* Left Media / Styles / Transitions / Clean / Text / Slideshow / Music Drawer + AI Tools */}
+        <aside className="w-[310px] lg:w-[348px] shrink-0 bg-[#1c1e24] border-r border-[#272a35] flex flex-col min-h-0 overflow-hidden">
+          {/* Active Drawer Section Header */}
+          <div className="flex items-center justify-between px-3 py-2.5 border-b border-[#272b36]">
+            <h2 className="text-xs font-semibold text-white tracking-tight">
+              {leftTab === 'media'
+                ? 'Media Library'
+                : leftTab === 'styles'
+                ? 'Video Styles & Presets'
+                : leftTab === 'transitions'
+                ? 'Transitions Library'
+                : leftTab === 'clean'
+                ? 'Watermark & Cleanup'
+                : leftTab === 'captions'
+                ? 'Text, Titles & Captions'
+                : leftTab === 'slideshow'
+                ? 'Slideshow Creator'
+                : 'Music & Audio'}
+            </h2>
             <label
               title="Import local video, image, or audio file"
-              className="p-1.5 rounded-md bg-[#272b37] hover:bg-[#323848] text-[#d8dce8] cursor-pointer transition-colors shrink-0 ml-1"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#272b37] hover:bg-[#323848] text-[11px] font-medium text-[#e2e7f4] cursor-pointer transition-colors shrink-0"
             >
               <Upload className="w-3.5 h-3.5" />
+              <span>Import</span>
               <input
                 type="file"
                 accept="video/*,audio/*,image/*"
@@ -338,102 +519,75 @@ export const SimpleWorkspace: React.FC<SimpleWorkspaceProps> = ({
             )}
 
             {leftTab === 'captions' && (
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-white">Transcript & Captions</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (!v2) return;
-                      onDispatch({
-                        type: 'ADD_CLIP',
-                        trackId: v2.id,
-                        media: {
-                          OTIO_SCHEMA: 'GeneratorReference.1',
-                          id: `txt-${Date.now()}`,
-                          name: 'Title Card',
-                          target_url: 'generator://title',
-                          available_range: {
-                            start_time: rationalTime(0, fps),
-                            duration: rationalTime(fps * 5, fps),
-                          },
-                          media_kind: 'text',
-                          width: settings.width,
-                          height: settings.height,
-                          fps,
-                          binFolder: 'Graphics',
-                          metadata: {},
-                        },
-                        insertAtFrame: playheadFrame,
-                        role: 'overlay',
-                        textOverlayText: 'New Title Overlay',
-                      });
-                    }}
-                    className="inline-flex items-center gap-1 rounded bg-blue-600 hover:bg-blue-500 px-2 py-1 text-[11px] font-medium text-white"
-                  >
-                    <Plus className="w-3 h-3" />
-                    <span>Add Title</span>
-                  </button>
-                </div>
-                <div className="flex items-center justify-between gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onDispatch({
-                        type: 'ADD_CAPTION_BLOCK',
-                        startFrame: playheadFrame,
-                        durationFrames: fps * 3,
-                        text: 'New caption line',
-                      })
-                    }
-                    className="flex-1 inline-flex items-center justify-center gap-1 rounded-md bg-[#232836] hover:bg-[#2d3345] border border-[#343c50] px-2 py-1.5 text-[11px] font-medium text-white"
-                  >
-                    <Plus className="w-3 h-3 text-cyan-300" />
-                    <span>Caption at Playhead</span>
-                  </button>
-                </div>
-                {transcript.map((seg) => (
-                  <div
-                    key={seg.id}
-                    className="rounded-lg bg-[#232630] border border-[#2f3443] p-2 space-y-1"
-                  >
-                    <div className="flex items-center justify-between text-[10px] font-mono-tabular text-[#8e97ab]">
-                      <button
-                        type="button"
-                        onClick={() => onSeekFrame(seg.start.value)}
-                        className="text-blue-400 hover:underline"
-                      >
-                        {toTimecode(seg.start, true)} → {toTimecode(seg.end, true)}
-                      </button>
-                      <div className="flex items-center gap-1.5">
-                        <span>{Math.round(seg.confidence * 100)}%</span>
-                        <button
-                          type="button"
-                          aria-label={`Delete caption ${seg.id}`}
-                          onClick={() =>
-                            onDispatch({ type: 'DELETE_CAPTION_BLOCK', segmentId: seg.id })
-                          }
-                          className="text-[#8e97ab] hover:text-red-400"
-                        >
-                          <Trash2 className="w-3 h-3" />
-                        </button>
-                      </div>
-                    </div>
-                    <input
-                      type="text"
-                      aria-label={`Edit caption at ${toTimecode(seg.start, true)}`}
-                      value={seg.text}
-                      onChange={(e) =>
+              <div className="space-y-3">
+                <TextStyleEditor
+                  clip={activeTextClip}
+                  onDispatch={onDispatch}
+                  onAddNewTitle={handleAddStyledTitle}
+                />
+
+                <div className="space-y-2 pt-2 border-t border-[#282c38]">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-white">Transcript &amp; Captions</span>
+                    <button
+                      type="button"
+                      onClick={() =>
                         onDispatch({
-                          type: 'AI_UPDATE_TRANSCRIPT_SEGMENT',
-                          segmentId: seg.id,
-                          text: e.target.value,
+                          type: 'ADD_CAPTION_BLOCK',
+                          startFrame: playheadFrame,
+                          durationFrames: fps * 3,
+                          text: 'New caption line',
                         })
                       }
-                      className="w-full rounded bg-[#16181f] border border-[#2d3240] px-2 py-1 text-xs text-white focus:outline-none focus:border-blue-500"
-                    />
+                      className="inline-flex items-center gap-1 rounded-md bg-[#232836] hover:bg-[#2d3345] border border-[#343c50] px-2 py-1 text-[11px] font-medium text-white"
+                    >
+                      <Plus className="w-3 h-3 text-cyan-300" />
+                      <span>Caption</span>
+                    </button>
                   </div>
-                ))}
+                  {transcript.map((seg) => (
+                    <div
+                      key={seg.id}
+                      className="rounded-lg bg-[#232630] border border-[#2f3443] p-2 space-y-1"
+                    >
+                      <div className="flex items-center justify-between text-[10px] font-mono-tabular text-[#8e97ab]">
+                        <button
+                          type="button"
+                          onClick={() => onSeekFrame(seg.start.value)}
+                          className="text-blue-400 hover:underline"
+                        >
+                          {toTimecode(seg.start, true)} → {toTimecode(seg.end, true)}
+                        </button>
+                        <div className="flex items-center gap-1.5">
+                          <span>{Math.round(seg.confidence * 100)}%</span>
+                          <button
+                            type="button"
+                            aria-label={`Delete caption ${seg.id}`}
+                            onClick={() =>
+                              onDispatch({ type: 'DELETE_CAPTION_BLOCK', segmentId: seg.id })
+                            }
+                            className="text-[#8e97ab] hover:text-red-400"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </div>
+                      </div>
+                      <input
+                        type="text"
+                        aria-label={`Edit caption at ${toTimecode(seg.start, true)}`}
+                        value={seg.text}
+                        onChange={(e) =>
+                          onDispatch({
+                            type: 'AI_UPDATE_TRANSCRIPT_SEGMENT',
+                            segmentId: seg.id,
+                            text: e.target.value,
+                          })
+                        }
+                        className="w-full rounded bg-[#16181f] border border-[#2d3240] px-2 py-1 text-xs text-white focus:outline-none focus:border-blue-500"
+                      />
+                    </div>
+                  ))}
+                </div>
               </div>
             )}
 
@@ -464,7 +618,66 @@ export const SimpleWorkspace: React.FC<SimpleWorkspaceProps> = ({
               </div>
             )}
 
-            {leftTab === 'effects' && (
+            {leftTab === 'styles' && (
+              <div className="space-y-3">
+                {/* One-Click Quick Video Styles */}
+                <div className="rounded-lg border border-[#2c3140] bg-[#161820] p-2.5 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-white flex items-center gap-1.5">
+                      <Palette className="w-3.5 h-3.5 text-amber-400" />
+                      Quick Video Styles
+                    </span>
+                    <span className="text-[10px] text-[#8d96aa]">
+                      {activeVideoClip ? activeVideoClip.name.replace(/_/g, ' ') : 'No clip'}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-5 gap-1.5">
+                    {SIMPLE_STYLE_PRESETS.map((st) => {
+                      const current = activeVideoClip?.metadata['cutcraft.simple'].stylePreset || 'original';
+                      const isActive = current === st.id;
+                      return (
+                        <button
+                          key={st.id}
+                          type="button"
+                          disabled={!activeVideoClip}
+                          onClick={() =>
+                            activeVideoClip &&
+                            onDispatch({
+                              type: 'UPDATE_SIMPLE_MACRO',
+                              clipId: activeVideoClip.id,
+                              modifiers: { stylePreset: st.id },
+                            })
+                          }
+                          className={`flex flex-col items-center gap-1 rounded-md p-1 border transition-colors disabled:opacity-40 ${
+                            isActive
+                              ? 'border-blue-400 bg-blue-500/15 text-white'
+                              : 'border-[#2c3140] bg-[#1e212b] text-[#9ea7ba] hover:text-white'
+                          }`}
+                        >
+                          <span className={`w-full h-5 rounded-sm bg-gradient-to-br ${st.swatch}`} />
+                          <span className="text-[9.5px] font-medium leading-none truncate w-full text-center">
+                            {st.label.split(' ')[0]}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <PresetEffectsStudio
+                  timeline={timeline}
+                  activeClip={activeClip}
+                  playheadFrame={playheadFrame}
+                  copiedAttributes={copiedAttributes}
+                  onCopyAttributes={onCopyAttributes}
+                  onDispatch={onDispatch}
+                  onSeekFrame={onSeekFrame}
+                  initialTab="trending"
+                />
+              </div>
+            )}
+
+            {leftTab === 'transitions' && (
               <PresetEffectsStudio
                 timeline={timeline}
                 activeClip={activeClip}
@@ -472,12 +685,40 @@ export const SimpleWorkspace: React.FC<SimpleWorkspaceProps> = ({
                 copiedAttributes={copiedAttributes}
                 onCopyAttributes={onCopyAttributes}
                 onDispatch={onDispatch}
+                onSeekFrame={onSeekFrame}
+                initialTab="transitions"
               />
             )}
 
-            {/* AI Tools Section (matching reference 1 bottom-left) */}
+            {leftTab === 'clean' && (
+              <div className="space-y-3">
+                <WatermarkRemoverPanel targetClip={activeVideoClip} onDispatch={onDispatch} />
+              </div>
+            )}
+
+            {/* AI Tools Section */}
             <div className="pt-3 border-t border-[#282c38] space-y-2">
-              <div className="text-xs font-semibold text-[#c9d0df]">AI Tools</div>
+              <div className="text-xs font-semibold text-[#c9d0df]">AI &amp; Cleanup Tools</div>
+
+              <button
+                type="button"
+                onClick={() => setLeftTab('clean')}
+                className={`w-full flex items-center justify-between gap-2 rounded-lg border px-3 py-2.5 text-left transition-colors ${
+                  leftTab === 'clean'
+                    ? 'bg-cyan-500/15 border-cyan-400/50 text-white'
+                    : 'bg-[#252833] hover:bg-[#2d3140] border-[#323746] text-white'
+                }`}
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <Eraser className="w-4 h-4 text-cyan-400 shrink-0" />
+                  <span className="text-xs font-medium whitespace-nowrap">
+                    Watermark &amp; Logo Remover
+                  </span>
+                </div>
+                <span className="text-[10px] font-mono-tabular text-cyan-300 shrink-0">
+                  {activeWatermarkCount > 0 ? `${activeWatermarkCount} active` : 'Open'}
+                </span>
+              </button>
 
               <button
                 type="button"
@@ -603,6 +844,10 @@ export const SimpleWorkspace: React.FC<SimpleWorkspaceProps> = ({
               onUpdateTransform={(clipId, patch) =>
                 onDispatch({ type: 'UPDATE_PRO_CLIP', clipId, transform: patch })
               }
+              onUpdateWatermarkRegion={(clipId, regionId, patch) =>
+                onDispatch({ type: 'UPDATE_WATERMARK_REMOVAL', clipId, regionId, patch })
+              }
+              onImportFiles={(files) => void onImportFiles(files)}
             />
           </div>
 
@@ -695,6 +940,18 @@ export const SimpleWorkspace: React.FC<SimpleWorkspaceProps> = ({
                   Auto-Duck
                 </button>
 
+                {/* Quick Edit Text Style shortcut when a text clip is selected */}
+                {activeClipPro.textOverlay && (
+                  <button
+                    type="button"
+                    onClick={() => setLeftTab('captions')}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-amber-500/20 border border-amber-400/40 text-amber-200 hover:bg-amber-500/30 transition-colors whitespace-nowrap"
+                  >
+                    <Type className="w-3.5 h-3.5" />
+                    <span>Edit Text Style</span>
+                  </button>
+                )}
+
                 {/* Non-Destructive "Edited in Pro" Indicator + Reset Option */}
                 {activeClipPro.hasProEdits && (
                   <div
@@ -719,7 +976,7 @@ export const SimpleWorkspace: React.FC<SimpleWorkspaceProps> = ({
                 )}
               </>
             ) : (
-              <span className="text-xs text-[#8f98ab]">Select a clip on the magnetic timeline to adjust macros</span>
+              <span className="text-xs text-[#8f98ab]">Import or add a clip to begin editing</span>
             )}
           </div>
         </section>
@@ -763,16 +1020,7 @@ export const SimpleWorkspace: React.FC<SimpleWorkspaceProps> = ({
           <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
-              onClick={() =>
-                activeClip &&
-                v1 &&
-                onDispatch({
-                  type: 'SPLIT_CLIP',
-                  trackId: v1.id,
-                  clipId: activeClip.id,
-                  splitFrame: playheadFrame,
-                })
-              }
+              onClick={handleSplitAtPlayhead}
               title="Split clip at playhead"
               className="inline-flex items-center gap-1 rounded-md bg-[#262934] hover:bg-[#333847] px-2.5 py-1.5 text-[11px] font-medium text-[#dce1ec]"
             >
@@ -781,18 +1029,8 @@ export const SimpleWorkspace: React.FC<SimpleWorkspaceProps> = ({
             </button>
             <button
               type="button"
-              onClick={() =>
-                activeClip &&
-                v1 &&
-                onDispatch({
-                  type: 'REMOVE_CLIP',
-                  trackId: v1.id,
-                  clipId: activeClip.id,
-                  ripple: true,
-                  enforceSyncLock: true,
-                })
-              }
-              title="Magnetic Ripple Delete (keeps overlays & audio synced)"
+              onClick={handleRippleDeleteSelected}
+              title="Delete selected clip (ripple syncs primary track)"
               className="inline-flex items-center gap-1 rounded-md bg-[#262934] hover:bg-red-500/25 hover:text-red-300 px-2.5 py-1.5 text-[11px] font-medium text-[#dce1ec]"
             >
               <Trash2 className="w-3.5 h-3.5" />
@@ -901,19 +1139,26 @@ export const SimpleWorkspace: React.FC<SimpleWorkspaceProps> = ({
                   })}
                 </div>
 
-                {/* Lane 2: Primary Magnetic Video Track (Emerald #3ec282 + Fade Transitions) */}
+                {/* Lane 2: Primary Magnetic Video Track (Emerald #3ec282 + Interactive Transitions) */}
                 <div className="relative h-12">
                   {v1Layout.map((entry) => {
                     if (entry.item.OTIO_SCHEMA === 'Transition.1') {
                       const left = (entry.start.value / fps) * zoomPxPerSec;
+                      const midpoint = entry.start.value + Math.round(entry.duration.value / 2);
                       return (
-                        <div
+                        <button
                           key={entry.item.id}
+                          type="button"
+                          title={`Click to preview or edit transition: ${entry.item.name}`}
+                          onClick={() => {
+                            onSeekFrame(midpoint);
+                            setLeftTab('transitions');
+                          }}
                           style={{ left: `${left}px` }}
-                          className="absolute top-0.5 z-10 h-11 px-2.5 rounded-lg bg-[#695d36]/95 border border-[#a18f54] flex items-center justify-center text-[11px] font-medium text-[#f4e8bf] shadow"
+                          className="absolute top-0.5 z-10 h-11 px-2.5 rounded-lg bg-[#695d36]/95 hover:bg-[#7d6f42] border border-[#a18f54] flex items-center justify-center text-[10.5px] font-semibold text-[#f4e8bf] shadow whitespace-nowrap transition-colors"
                         >
-                          Fade
-                        </div>
+                          {entry.item.name}
+                        </button>
                       );
                     }
                     if (entry.item.OTIO_SCHEMA !== 'Clip.2') return null;

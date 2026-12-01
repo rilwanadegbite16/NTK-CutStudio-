@@ -6,6 +6,7 @@ import {
   ChevronRight,
   CornerDownRight,
   Diamond,
+  Eraser,
   Eye,
   EyeOff,
   Folder,
@@ -59,9 +60,11 @@ import { aiAccelerator } from '../engine/aiAccelerator';
 import { getMediaThumbnailDataUrl, renderMediaFrameToCanvas } from '../engine/syntheticFootage';
 import { AudioMixer } from './AudioMixer';
 import { BezierCurveGraph } from './BezierCurveGraph';
-import { PresetEffectsStudio } from './PresetEffectsStudio';
+import { PresetBrowserTab, PresetEffectsStudio } from './PresetEffectsStudio';
 import { ProgramMonitor } from './ProgramMonitor';
+import { TextStyleEditor } from './TextStyleEditor';
 import { VideoScopes } from './VideoScopes';
+import { WatermarkRemoverPanel } from './WatermarkRemoverPanel';
 
 export type ProEditTool =
   | 'select'
@@ -86,7 +89,7 @@ interface ProWorkspaceProps {
   onSelectClip: (clipId: string | null) => void;
   onSeekFrame: (frame: number) => void;
   onTogglePlay: () => void;
-  onDispatch: (cmd: EditCommand) => void;
+  onDispatch: (cmd: EditCommand) => boolean | void;
   onImportFiles: (files: FileList | null) => void;
   onOpenOtioModal: () => void;
 }
@@ -122,6 +125,7 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
   const [selectedFolder, setSelectedFolder] = useState('Master');
   const [binView, setBinView] = useState<'list' | 'grid'>('list');
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('video');
+  const [effectsInitialTab, setEffectsInitialTab] = useState<PresetBrowserTab | undefined>(undefined);
   const [sourceMediaId, setSourceMediaId] = useState<string>(
     timeline.metadata['cutcraft.mediaBin'][1]?.id ||
       timeline.metadata['cutcraft.mediaBin'][0]?.id ||
@@ -575,6 +579,10 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
               selectedClipId={activeClip?.id || null}
               showTransformOverlay={false}
               onScopePixels={setScopePixels}
+              onUpdateWatermarkRegion={(clipId, regionId, patch) =>
+                onDispatch({ type: 'UPDATE_WATERMARK_REMOVAL', clipId, regionId, patch })
+              }
+              onImportFiles={onImportFiles}
             />
           </div>
 
@@ -729,6 +737,11 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
           <div className="flex-1 overflow-y-auto p-2.5 space-y-2 min-h-0 text-xs">
             {inspectorTab === 'video' && activeClip && activeClipPro && activeClipEff && (
               <>
+                {activeClipPro.textOverlay && (
+                  <div className="pb-2 border-b border-[#252a36]">
+                    <TextStyleEditor clip={activeClip} onDispatch={onDispatch} compact />
+                  </div>
+                )}
                 <div className="space-y-1.5">
                   <div className="text-[11px] font-semibold text-[#cfd5e2]">Transform</div>
                   <div className="grid grid-cols-2 gap-1.5">
@@ -1147,6 +1160,11 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
                   )}
                 </div>
 
+                {/* Watermark & Logo Removal (Real Pixel Inpaint / Blur / Clone) */}
+                <div className="pt-2 border-t border-[#252a36]">
+                  <WatermarkRemoverPanel targetClip={activeClip} onDispatch={onDispatch} compact />
+                </div>
+
                 {/* Bezier Keyframe Curve Graph (matching Reference 2 + Per-Preset Keyframes & Speed Ramp) */}
                 <BezierCurveGraph
                   clip={activeClip}
@@ -1408,6 +1426,8 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
                   copiedAttributes={copiedAttributes}
                   onCopyAttributes={onCopyAttributes}
                   onDispatch={onDispatch}
+                  onSeekFrame={onSeekFrame}
+                  initialTab={effectsInitialTab}
                   compact
                 />
 
@@ -1461,8 +1481,11 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
 
             {inspectorTab === 'ai' && (
               <div className="space-y-3">
+                {/* Watermark & Logo Remover */}
+                <WatermarkRemoverPanel targetClip={activeClip} onDispatch={onDispatch} compact />
+
                 {/* Auto Captions & Transcript Editor */}
-                <div className="space-y-1.5">
+                <div className="pt-2 border-t border-[#252a36] space-y-1.5">
                   <div className="flex items-center justify-between">
                     <span className="text-[11px] font-semibold text-white flex items-center gap-1.5">
                       <Captions className="w-3.5 h-3.5 text-blue-400" />
@@ -1704,6 +1727,71 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
           >
             <Link2 className="w-3.5 h-3.5" />
             <span className="text-[10px] leading-none">Link Selection</span>
+          </button>
+
+          {/* Transitions Quick Open */}
+          <button
+            type="button"
+            onClick={() => {
+              setInspectorTab('effects');
+              setEffectsInitialTab('transitions');
+              setToolFeedback('Opened Transitions library in Inspector.');
+            }}
+            className={`px-2.5 py-1 rounded-md flex flex-col items-center justify-center gap-0.5 whitespace-nowrap shrink-0 ${
+              inspectorTab === 'effects' && effectsInitialTab === 'transitions'
+                ? 'text-blue-300 bg-blue-600/20'
+                : 'text-[#aeb7ca] hover:bg-[#252a38] hover:text-white'
+            }`}
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span className="text-[10px] leading-none">Transitions</span>
+          </button>
+
+          {/* Watermark Clean Quick Open */}
+          <button
+            type="button"
+            onClick={() => {
+              setInspectorTab('ai');
+              setToolFeedback('Opened Watermark & Logo Remover in Inspector.');
+            }}
+            className={`px-2.5 py-1 rounded-md flex flex-col items-center justify-center gap-0.5 whitespace-nowrap shrink-0 ${
+              inspectorTab === 'ai'
+                ? 'text-cyan-300 bg-cyan-500/20'
+                : 'text-[#aeb7ca] hover:bg-[#252a38] hover:text-white'
+            }`}
+          >
+            <Eraser className="w-3.5 h-3.5" />
+            <span className="text-[10px] leading-none">Clean</span>
+          </button>
+
+          {/* Delete Selected Clip */}
+          <button
+            type="button"
+            onClick={() => {
+              if (!selectedClipEntry) {
+                setToolFeedback('Select a clip on the timeline to delete.');
+                return;
+              }
+              const isPrimary = selectedClipEntry.track.metadata['cutcraft.track'].code === 'V1';
+              const ok = onDispatch({
+                type: 'REMOVE_CLIP',
+                trackId: selectedClipEntry.track.id,
+                clipId: selectedClipEntry.clip.id,
+                ripple: isPrimary,
+                enforceSyncLock: isPrimary,
+              });
+              if (ok === false) {
+                setToolFeedback('Cannot delete clip on a locked track.');
+              } else {
+                onSelectClip(null);
+                setToolFeedback(`Deleted ${selectedClipEntry.clip.name}`);
+              }
+            }}
+            title="Delete selected clip (Del / Backspace)"
+            className="px-2.5 py-1 rounded-md flex flex-col items-center justify-center gap-0.5 text-[#aeb7ca] hover:bg-red-500/20 hover:text-red-300 whitespace-nowrap shrink-0"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            <span className="text-[10px] leading-none">Delete</span>
           </button>
 
           <div className="h-7 w-px bg-[#2c3242] mx-1.5" />
@@ -2023,15 +2111,25 @@ export const ProWorkspace: React.FC<ProWorkspaceProps> = ({
                       {layout.map((entry) => {
                         if (entry.item.OTIO_SCHEMA === 'Transition.1') {
                           const left = (entry.start.value / fps) * zoomPxPerSec;
-                          const width = Math.max(20, (entry.duration.value / fps) * zoomPxPerSec);
+                          const width = Math.max(28, (entry.duration.value / fps) * zoomPxPerSec);
+                          const midpoint = entry.start.value + Math.round(entry.duration.value / 2);
                           return (
-                            <div
+                            <button
                               key={entry.item.id}
+                              type="button"
+                              title={`Transition: ${entry.item.name} (click to preview & edit)`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onSeekFrame(midpoint);
+                                setInspectorTab('effects');
+                                setEffectsInitialTab('transitions');
+                                setToolFeedback(`Previewing transition: ${entry.item.name}`);
+                              }}
                               style={{ left: `${left}px`, width: `${width}px` }}
-                              className="absolute top-1 bottom-1 z-10 rounded bg-emerald-500/35 border border-emerald-300/70 flex items-center justify-center text-[9px] font-semibold text-emerald-100"
+                              className="absolute top-1 bottom-1 z-10 rounded bg-emerald-500/35 hover:bg-emerald-500/55 border border-emerald-300/70 flex items-center justify-center px-1 text-[9px] font-semibold text-emerald-100 truncate transition-colors"
                             >
-                              X
-                            </div>
+                              {entry.item.name.split(' ')[0]}
+                            </button>
                           );
                         }
                         if (entry.item.OTIO_SCHEMA !== 'Clip.2') return null;

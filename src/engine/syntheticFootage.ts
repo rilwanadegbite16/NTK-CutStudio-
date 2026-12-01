@@ -10,6 +10,24 @@ const importedVideoElements = new Map<string, HTMLVideoElement>();
 const importedImageElements = new Map<string, HTMLImageElement>();
 const thumbnailCache = new Map<string, string>();
 const scratchCanvasMap = new Map<string, HTMLCanvasElement>();
+const mediaUpdateListeners = new Set<() => void>();
+
+function notifyMediaUpdate(): void {
+  for (const cb of mediaUpdateListeners) {
+    try {
+      cb();
+    } catch {
+      // Ignore subscriber errors
+    }
+  }
+}
+
+export function subscribeImportedMediaUpdates(listener: () => void): () => void {
+  mediaUpdateListeners.add(listener);
+  return () => {
+    mediaUpdateListeners.delete(listener);
+  };
+}
 
 export function registerImportedVideo(mediaId: string, objectUrl: string): HTMLVideoElement {
   const existing = importedVideoElements.get(mediaId);
@@ -20,6 +38,8 @@ export function registerImportedVideo(mediaId: string, objectUrl: string): HTMLV
   video.playsInline = true;
   video.preload = 'auto';
   video.crossOrigin = 'anonymous';
+  video.addEventListener('loadeddata', notifyMediaUpdate);
+  video.addEventListener('seeked', notifyMediaUpdate);
   importedVideoElements.set(mediaId, video);
   return video;
 }
@@ -28,6 +48,7 @@ export function registerImportedImage(mediaId: string, objectUrl: string): HTMLI
   const existing = importedImageElements.get(mediaId);
   if (existing) return existing;
   const img = new Image();
+  img.addEventListener('load', notifyMediaUpdate);
   img.src = objectUrl;
   importedImageElements.set(mediaId, img);
   return img;

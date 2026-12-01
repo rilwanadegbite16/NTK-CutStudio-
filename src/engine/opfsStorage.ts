@@ -141,16 +141,26 @@ export class BrowserProjectStorage implements ProjectStorage<Blob> {
           if (handle.kind === 'file' && name.endsWith('.otio.json')) {
             const file = await (handle as FileSystemFileHandle).getFile();
             const id = name.replace(/\.otio\.json$/, '');
+            let displayName = id;
+            try {
+              const text = await file.text();
+              const parsed = JSON.parse(text) as { name?: string };
+              if (parsed.name && typeof parsed.name === 'string') {
+                displayName = parsed.name;
+              }
+            } catch {
+              // Keep id fallback
+            }
             summaries.push({
               id,
-              name: id,
+              name: displayName,
               updatedAt: file.lastModified,
               byteSize: file.size,
               storageBackend: 'opfs',
             });
           }
         }
-        return summaries;
+        return summaries.sort((a, b) => b.updatedAt - a.updatedAt);
       } catch {
         // Fallback to IDB
       }
@@ -166,15 +176,41 @@ export class BrowserProjectStorage implements ProjectStorage<Blob> {
         req.onsuccess = () => resolve(req.result || []);
         req.onerror = () => reject(req.error);
       });
-      return rows.map((r) => ({
-        id: r.id,
-        name: r.name,
-        updatedAt: r.updatedAt,
-        byteSize: r.byteSize,
-        storageBackend: 'indexeddb',
-      }));
+      return rows
+        .map((r) => ({
+          id: r.id,
+          name: r.name,
+          updatedAt: r.updatedAt,
+          byteSize: r.byteSize,
+          storageBackend: 'indexeddb' as const,
+        }))
+        .sort((a, b) => b.updatedAt - a.updatedAt);
     } catch {
       return [];
+    }
+  }
+
+  async deleteProject(projectId: string): Promise<void> {
+    await this.initialize();
+    const filename = `${projectId}.otio.json`;
+    if (this.opfsRoot && this.backend === 'opfs') {
+      try {
+        const dir = await this.opfsRoot.getDirectoryHandle('projects');
+        await dir.removeEntry(filename);
+      } catch {
+        // Ignore if not present in OPFS
+      }
+    }
+    try {
+      const db = await openIDB();
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(STORE_PROJECTS, 'readwrite');
+        tx.objectStore(STORE_PROJECTS).delete(projectId);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    } catch {
+      // Ignore if not present in IDB
     }
   }
 

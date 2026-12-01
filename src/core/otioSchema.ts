@@ -21,6 +21,7 @@ import {
   evaluatePresetStack,
 } from './presetRegistry';
 import type { SpeedRampConfig } from './speedRamp';
+import type { WatermarkRemovalRegion } from './watermarkRemoval';
 
 export type TrackKind = 'Video' | 'Audio';
 export type AspectRatioPreset = '16:9' | '9:16' | '1:1';
@@ -112,6 +113,7 @@ export interface ProClipMetadata {
   speed: number; // 0.25..4
   speedRamp?: SpeedRampConfig;
   mask?: ClipMaskSettings;
+  watermarkRemovals?: WatermarkRemovalRegion[];
   keyframes: Record<string, Keyframe[]>; // property name e.g. 'opacity', 'scaleX', 'positionX', 'volume'
   textOverlay?: TextOverlayStyle;
 }
@@ -364,6 +366,7 @@ export function defaultProMetadata(overrides?: Partial<ProClipMetadata>): ProCli
     speed: overrides?.speed ?? 1,
     ...(overrides?.speedRamp ? { speedRamp: overrides.speedRamp } : {}),
     ...(overrides?.mask ? { mask: overrides.mask } : {}),
+    ...(overrides?.watermarkRemovals ? { watermarkRemovals: overrides.watermarkRemovals } : {}),
     keyframes: overrides?.keyframes || {},
     ...(overrides?.textOverlay ? { textOverlay: overrides.textOverlay } : {}),
   };
@@ -446,6 +449,7 @@ export interface EffectiveClipParams {
   speed: number;
   speedRamp?: SpeedRampConfig;
   mask?: ClipMaskSettings;
+  watermarkRemovals: WatermarkRemovalRegion[];
   autoDuck: boolean;
   stylePreset: string | null;
   presetFx: EvaluatedPresetStackOutput;
@@ -584,6 +588,7 @@ export function computeEffectiveClipParams(
     speed,
     speedRamp: pro.speedRamp,
     mask: pro.mask,
+    watermarkRemovals: (pro.watermarkRemovals || []).filter((r) => r.enabled),
     autoDuck,
     stylePreset: simple.stylePreset,
     presetFx,

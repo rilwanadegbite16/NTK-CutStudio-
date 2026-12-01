@@ -13,7 +13,8 @@ export type ExportContainer = 'mp4' | 'webm';
 export type VideoCodecCandidate =
   | 'avc1.640028' // H.264 High Profile Level 4.0 (1080p/4K)
   | 'avc1.42001f' // H.264 Baseline Level 3.1 (universal fallback)
-  | 'vp09.00.10.08' // VP9 Profile 0
+  | 'vp09.00.41.08' // VP9 Profile 0 Level 4.1 (1080p60)
+  | 'vp09.00.10.08' // VP9 Profile 0 Level 1.0 (legacy fallback)
   | 'vp8'; // VP8
 
 export type AudioCodecCandidate = 'mp4a.40.2' | 'opus';
@@ -41,8 +42,8 @@ export interface ResolvedExportPlan {
 }
 
 export const VIDEO_CODEC_PROBE_ORDER: Record<ExportContainer, VideoCodecCandidate[]> = {
-  mp4: ['avc1.640028', 'avc1.42001f', 'vp09.00.10.08', 'vp8'],
-  webm: ['vp09.00.10.08', 'vp8'],
+  mp4: ['avc1.640028', 'avc1.42001f', 'vp09.00.41.08', 'vp09.00.10.08', 'vp8'],
+  webm: ['vp09.00.41.08', 'vp09.00.10.08', 'vp8'],
 };
 
 export const AUDIO_CODEC_PROBE_ORDER: AudioCodecCandidate[] = ['mp4a.40.2', 'opus'];
@@ -50,7 +51,7 @@ export const AUDIO_CODEC_PROBE_ORDER: AudioCodecCandidate[] = ['mp4a.40.2', 'opu
 export function formatVideoCodecLabel(codec: VideoCodecCandidate | 'mediarecorder'): string {
   if (codec === 'avc1.640028') return 'H.264 High (avc1.640028)';
   if (codec === 'avc1.42001f') return 'H.264 Baseline (avc1.42001f)';
-  if (codec === 'vp09.00.10.08') return 'VP9 (vp09)';
+  if (codec === 'vp09.00.41.08' || codec === 'vp09.00.10.08') return 'VP9 (vp09)';
   if (codec === 'vp8') return 'VP8';
   return 'MediaRecorder';
 }
@@ -81,6 +82,7 @@ export function resolveExportPlan(
   };
 
   const pickWebmVideo = (): VideoCodecCandidate | null => {
+    if (support.video['vp09.00.41.08']) return 'vp09.00.41.08';
     if (support.video['vp09.00.10.08']) return 'vp09.00.10.08';
     if (support.video['vp8']) return 'vp8';
     return null;

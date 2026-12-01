@@ -15,6 +15,7 @@ import {
 import { RationalTime, TimeRange } from './rationalTime';
 import { CubeLutData } from './cubeLut';
 import { PresetBlendMode, RichTransitionType } from './presetRegistry';
+import type { WatermarkRemovalRegion } from './watermarkRemoval';
 
 export type OpaqueFrameSurface = unknown;
 export type OpaqueRenderTarget = unknown;
@@ -75,6 +76,7 @@ export interface CompositorLayer<TSurface = OpaqueFrameSurface> {
   gamma?: [number, number, number];
   gain?: [number, number, number];
   mask?: ClipMaskSettings;
+  watermarkRemovals?: WatermarkRemovalRegion[];
   localFrame?: number;
   vignette?: number;
   grain?: number;
@@ -149,6 +151,7 @@ export interface ProjectStorage<TBinary = OpaqueBinaryPayload> {
   saveProject(timeline: OtioTimeline): Promise<void>;
   loadProject(projectId: string): Promise<OtioTimeline | null>;
   listProjects(): Promise<ProjectPackageSummary[]>;
+  deleteProject?(projectId: string): Promise<void>;
   saveMediaBlob(key: string, data: TBinary, category: 'media' | 'proxy' | 'thumbnail' | 'waveform'): Promise<void>;
   loadMediaBlob(key: string, category: 'media' | 'proxy' | 'thumbnail' | 'waveform'): Promise<TBinary | null>;
   getQuotaEstimate(): Promise<{ usedBytes: number; quotaBytes: number }>;
@@ -156,7 +159,7 @@ export interface ProjectStorage<TBinary = OpaqueBinaryPayload> {
 
 export interface ExportOptions {
   container: 'mp4' | 'webm';
-  videoCodec: 'avc1.42001f' | 'vp09.00.10.08' | 'vp8';
+  videoCodec: 'avc1.42001f' | 'vp09.00.41.08' | 'vp09.00.10.08' | 'vp8';
   width: number;
   height: number;
   fps: number;

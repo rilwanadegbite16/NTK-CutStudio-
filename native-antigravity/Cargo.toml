@@ -3,14 +3,19 @@ resolver = "2"
 members = [
   "crates/nle-core",
   "crates/nle-render",
+  "crates/nle-media",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 
 [workspace.dependencies]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-thiserror = "1.0"
+thiserror = "2.0"
+bytemuck = { version = "1.19", features = ["derive"] }
+wgpu = "24.0"
+naga = { version = "24.0", features = ["wgsl-in"] }
+pollster = "0.4"

@@ -1,0 +1,17 @@
+[package]
+name = "nle-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native media decode/encode/muxing, codec capability negotiation, hardware acceleration probing, and deterministic offline PCM audio mixdown for NTK CutStudio / Antigravity."
+
+[features]
+default = []
+# Enable direct libavformat/libavcodec C-API integration hooks (requires system FFmpeg dev headers)
+ffmpeg-native = []
+
+[dependencies]
+nle-core = { path = "../nle-core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

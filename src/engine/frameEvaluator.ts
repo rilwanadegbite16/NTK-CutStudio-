@@ -172,6 +172,7 @@ export function buildCompositorLayersAtFrame(
               transitionProgress: progress,
               isIncomingTransition: true,
               framingMode: incSlide?.framingMode,
+              watermarkRemovals: incEff.watermarkRemovals,
             });
           }
         } else {
@@ -224,6 +225,7 @@ export function buildCompositorLayersAtFrame(
               transitionProgress: progress,
               isIncomingTransition: false,
               framingMode: outSlide?.framingMode,
+              watermarkRemovals: outEff.watermarkRemovals,
             });
           }
         }
@@ -326,6 +328,7 @@ export function buildCompositorLayersAtFrame(
           framingMode: slideMeta?.framingMode,
           collageLayout: slideMeta?.collageLayout,
           collageSources,
+          watermarkRemovals: eff.watermarkRemovals,
         });
       }
     }

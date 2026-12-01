@@ -8,6 +8,7 @@
 import { CompositorLayer, GpuCompositor } from '../core/adapters';
 import { CubeLutData, sampleCubeLut } from '../core/cubeLut';
 import { ClipMaskSettings, PreviewResolution } from '../core/otioSchema';
+import { WatermarkRemovalRegion } from '../core/watermarkRemoval';
 import {
   NTK_COMPOSITOR_WGSL,
   WGSL_FULL_UNIFORM_BYTE_LENGTH,
@@ -93,6 +94,8 @@ export class BrowserGpuCompositor implements GpuCompositor<HTMLCanvasElement, Br
   private lutScratchCtx: CanvasRenderingContext2D | null = null;
   private maskScratch: HTMLCanvasElement | null = null;
   private maskScratchCtx: CanvasRenderingContext2D | null = null;
+  private wmScratch: HTMLCanvasElement | null = null;
+  private wmScratchCtx: CanvasRenderingContext2D | null = null;
   private scopeCanvas: HTMLCanvasElement | null = null;
   private scopeCtx: CanvasRenderingContext2D | null = null;
   private frameCounter = 0;
@@ -248,6 +251,212 @@ export class BrowserGpuCompositor implements GpuCompositor<HTMLCanvasElement, Br
     ctx.fillStyle = '#090b0f';
     ctx.fillRect(0, 0, w, h);
     ctx.restore();
+  }
+
+  /**
+   * Real pixel-level non-destructive Watermark / Logo Removal executed on the composed
+   * video buffer before upper text overlays and final WebGPU/WebGL2/Canvas2D presentation
+   * (so both live preview and exported video remove watermarks identically).
+   */
+  private applyWatermarkRemovalRegions(
+    regions: WatermarkRemovalRegion[],
+    w: number,
+    h: number
+  ): void {
+    if (!this.offscreenCompose || !this.offscreenCtx || regions.length === 0) return;
+    const ctx = this.offscreenCtx;
+
+    if (!this.wmScratch) {
+      this.wmScratch = document.createElement('canvas');
+      this.wmScratchCtx = this.wmScratch.getContext('2d', { willReadFrequently: true });
+    }
+    const scratch = this.wmScratch;
+    const sctx = this.wmScratchCtx;
+    if (!scratch || !sctx) return;
+
+    for (const region of regions) {
+      if (!region.enabled || region.strength <= 0.01) continue;
+      const rx = Math.max(0, Math.min(w - 4, Math.round(region.x * w)));
+      const ry = Math.max(0, Math.min(h - 4, Math.round(region.y * h)));
+      const rw = Math.max(4, Math.min(w - rx, Math.round(region.width * w)));
+      const rh = Math.max(4, Math.min(h - ry, Math.round(region.height * h)));
+      const strength = Math.max(0, Math.min(1, region.strength));
+      const featherPx = Math.max(1, Math.round(Math.min(rw, rh) * Math.max(0.05, region.feather * 0.42)));
+
+      if (region.mode === 'blur') {
+        if (scratch.width !== w || scratch.height !== h) {
+          scratch.width = w;
+          scratch.height = h;
+        }
+        sctx.save();
+        sctx.setTransform(1, 0, 0, 1, 0, 0);
+        sctx.clearRect(0, 0, w, h);
+        const blurPx = Math.max(6, Math.round(Math.min(rw, rh) * (0.28 + strength * 0.35)));
+        sctx.filter = `blur(${blurPx}px)`;
+        sctx.drawImage(this.offscreenCompose, 0, 0, w, h);
+        sctx.filter = 'none';
+        sctx.restore();
+
+        ctx.save();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.globalAlpha = strength;
+        ctx.beginPath();
+        ctx.roundRect(rx, ry, rw, rh, Math.min(featherPx, rw / 2, rh / 2));
+        ctx.clip();
+        ctx.drawImage(scratch, 0, 0, w, h);
+        ctx.restore();
+      } else if (region.mode === 'clone') {
+        // Pick the cleanest adjacent in-bounds patch outside the watermark box
+        let sx = rx;
+        let sy = ry - rh - 4;
+        if (sy < 0) {
+          sy = ry;
+          sx = rx - rw - 4;
+        }
+        if (sx < 0) {
+          sx = rx;
+          sy = ry + rh + 4;
+        }
+        if (sy + rh > h) {
+          sy = ry;
+          sx = rx + rw + 4;
+        }
+        sx = Math.max(0, Math.min(w - rw, sx));
+        sy = Math.max(0, Math.min(h - rh, sy));
+
+        if (scratch.width !== rw || scratch.height !== rh) {
+          scratch.width = rw;
+          scratch.height = rh;
+        }
+        sctx.save();
+        sctx.setTransform(1, 0, 0, 1, 0, 0);
+        sctx.clearRect(0, 0, rw, rh);
+        sctx.drawImage(this.offscreenCompose, sx, sy, rw, rh, 0, 0, rw, rh);
+        sctx.restore();
+
+        // Apply feathered edge blend on cloned patch
+        const patchData = sctx.getImageData(0, 0, rw, rh);
+        const destData = ctx.getImageData(rx, ry, rw, rh);
+        const pd = patchData.data;
+        const dd = destData.data;
+        for (let py = 0; py < rh; py++) {
+          const fy = Math.min(1, (py + 1) / featherPx, (rh - py) / featherPx);
+          for (let px = 0; px < rw; px++) {
+            const fx = Math.min(1, (px + 1) / featherPx, (rw - px) / featherPx);
+            const a = Math.min(fx, fy) * strength;
+            const invA = 1 - a;
+            const i = (py * rw + px) * 4;
+            dd[i] = Math.round(dd[i] * invA + pd[i] * a);
+            dd[i + 1] = Math.round(dd[i + 1] * invA + pd[i + 1] * a);
+            dd[i + 2] = Math.round(dd[i + 2] * invA + pd[i + 2] * a);
+          }
+        }
+        ctx.putImageData(destData, rx, ry);
+      } else {
+        // Smart Inpaint: smooth edge-weighted inverse-distance border interpolation
+        const pad = 4;
+        const bx = Math.max(0, rx - pad);
+        const by = Math.max(0, ry - pad);
+        const bw = Math.min(w - bx, rw + (rx - bx) + pad);
+        const bh = Math.min(h - by, rh + (ry - by) + pad);
+        const img = ctx.getImageData(bx, by, bw, bh);
+        const d = img.data;
+
+        const ix0 = rx - bx;
+        const iy0 = ry - by;
+        const hasTop = iy0 > 0;
+        const hasBottom = iy0 + rh < bh;
+        const hasLeft = ix0 > 0;
+        const hasRight = ix0 + rw < bw;
+
+        const sample = (x: number, y: number): [number, number, number] => {
+          const cx = Math.max(0, Math.min(bw - 1, x));
+          const cy = Math.max(0, Math.min(bh - 1, y));
+          const idx = (cy * bw + cx) * 4;
+          return [d[idx], d[idx + 1], d[idx + 2]];
+        };
+
+        // Pre-copy source border samples so interior writes never contaminate reads
+        const topRow: Array<[number, number, number]> = [];
+        const botRow: Array<[number, number, number]> = [];
+        const leftCol: Array<[number, number, number]> = [];
+        const rightCol: Array<[number, number, number]> = [];
+
+        for (let px = 0; px < rw; px++) {
+          const gx = ix0 + px;
+          const t1 = sample(gx, iy0 - 1);
+          const t2 = sample(gx, Math.max(0, iy0 - 2));
+          topRow.push([(t1[0] + t2[0]) * 0.5, (t1[1] + t2[1]) * 0.5, (t1[2] + t2[2]) * 0.5]);
+          const b1 = sample(gx, iy0 + rh);
+          const b2 = sample(gx, Math.min(bh - 1, iy0 + rh + 1));
+          botRow.push([(b1[0] + b2[0]) * 0.5, (b1[1] + b2[1]) * 0.5, (b1[2] + b2[2]) * 0.5]);
+        }
+        for (let py = 0; py < rh; py++) {
+          const gy = iy0 + py;
+          const l1 = sample(ix0 - 1, gy);
+          const l2 = sample(Math.max(0, ix0 - 2), gy);
+          leftCol.push([(l1[0] + l2[0]) * 0.5, (l1[1] + l2[1]) * 0.5, (l1[2] + l2[2]) * 0.5]);
+          const r1 = sample(ix0 + rw, gy);
+          const r2 = sample(Math.min(bw - 1, ix0 + rw + 1), gy);
+          rightCol.push([(r1[0] + r2[0]) * 0.5, (r1[1] + r2[1]) * 0.5, (r1[2] + r2[2]) * 0.5]);
+        }
+
+        for (let py = 0; py < rh; py++) {
+          const fy = Math.min(1, (py + 1) / featherPx, (rh - py) / featherPx);
+          const dTop = py + 1;
+          const dBot = rh - py;
+          for (let px = 0; px < rw; px++) {
+            const fx = Math.min(1, (px + 1) / featherPx, (rw - px) / featherPx);
+            const dLeft = px + 1;
+            const dRight = rw - px;
+
+            let rSum = 0;
+            let gSum = 0;
+            let bSum = 0;
+            let wSum = 0;
+
+            if (hasTop) {
+              const wt = 1 / (dTop * dTop);
+              rSum += topRow[px][0] * wt;
+              gSum += topRow[px][1] * wt;
+              bSum += topRow[px][2] * wt;
+              wSum += wt;
+            }
+            if (hasBottom) {
+              const wb = 1 / (dBot * dBot);
+              rSum += botRow[px][0] * wb;
+              gSum += botRow[px][1] * wb;
+              bSum += botRow[px][2] * wb;
+              wSum += wb;
+            }
+            if (hasLeft) {
+              const wl = 1 / (dLeft * dLeft);
+              rSum += leftCol[py][0] * wl;
+              gSum += leftCol[py][1] * wl;
+              bSum += leftCol[py][2] * wl;
+              wSum += wl;
+            }
+            if (hasRight) {
+              const wr = 1 / (dRight * dRight);
+              rSum += rightCol[py][0] * wr;
+              gSum += rightCol[py][1] * wr;
+              bSum += rightCol[py][2] * wr;
+              wSum += wr;
+            }
+
+            if (wSum > 0) {
+              const a = Math.min(fx, fy) * strength;
+              const invA = 1 - a;
+              const idx = ((iy0 + py) * bw + (ix0 + px)) * 4;
+              d[idx] = Math.round(d[idx] * invA + (rSum / wSum) * a);
+              d[idx + 1] = Math.round(d[idx + 1] * invA + (gSum / wSum) * a);
+              d[idx + 2] = Math.round(d[idx + 2] * invA + (bSum / wSum) * a);
+            }
+          }
+        }
+        ctx.putImageData(img, bx, by);
+      }
+    }
   }
 
   private ensureGrainTile(): HTMLCanvasElement | null {
@@ -658,9 +867,13 @@ export class BrowserGpuCompositor implements GpuCompositor<HTMLCanvasElement, Br
           const sat = Math.max(0, layer.saturation);
           const sepia = layer.temperature > 0 ? Math.min(0.45, layer.temperature * 0.4) : 0;
           const hue = layer.temperature < 0 ? layer.temperature * 24 : 0;
-          return `brightness(${bright.toFixed(2)}) contrast(${contrast.toFixed(
-            2
-          )}) saturate(${sat.toFixed(2)}) sepia(${sepia.toFixed(2)}) hue-rotate(${hue.toFixed(0)}deg)`;
+          const parts: string[] = [];
+          if (Math.abs(bright - 1) > 0.01) parts.push(`brightness(${bright.toFixed(2)})`);
+          if (Math.abs(contrast - 1) > 0.01) parts.push(`contrast(${contrast.toFixed(2)})`);
+          if (Math.abs(sat - 1) > 0.01) parts.push(`saturate(${sat.toFixed(2)})`);
+          if (sepia > 0.01) parts.push(`sepia(${sepia.toFixed(2)})`);
+          if (Math.abs(hue) >= 1) parts.push(`hue-rotate(${hue.toFixed(0)}deg)`);
+          return parts.length > 0 ? parts.join(' ') : 'none';
         };
 
         const colorFilter = buildColorFilter();
@@ -847,6 +1060,12 @@ export class BrowserGpuCompositor implements GpuCompositor<HTMLCanvasElement, Br
         }
       }
       ctx.restore();
+
+      // Apply per-clip non-destructive watermark / logo removal right after the video layer
+      // so text/caption overlays on upper tracks (V2) remain razor-sharp on top!
+      if (!layer.textOverlay && layer.watermarkRemovals && layer.watermarkRemovals.length > 0) {
+        this.applyWatermarkRemovalRegions(layer.watermarkRemovals, w, h);
+      }
     }
     ctx.restore();
 
